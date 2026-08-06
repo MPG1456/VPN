@@ -1,20 +1,12 @@
-#!/usr/bin/env python3
-# database.py - SQLite database operations
-
 import sqlite3
 import hashlib
 import secrets
 import time
 from datetime import datetime, timedelta
 from contextlib import contextmanager
-from config import Config
+from server_config import Config
 
 class Database:
-    """
-    Database manager for VPN user data and traffic logging.
-    Uses SQLite for simplicity - no external database server needed.
-    """
-    
     def __init__(self, db_path=None):
         if db_path is None:
             db_path = Config.DATABASE_PATH
@@ -23,15 +15,6 @@ class Database:
     
     @contextmanager
     def get_connection(self):
-        """
-        Context manager for database connections.
-        Ensures connections are always closed.
-        
-        Usage:
-            with db.get_connection() as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT * FROM users")
-        """
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row  # Access columns by name
         try:
@@ -40,14 +23,9 @@ class Database:
             conn.close()
     
     def _init_database(self):
-        """
-        Create all tables if they don't exist.
-        """
         with self.get_connection() as conn:
             cursor = conn.cursor()
             
-            # ---------- Users Table ----------
-            # Stores all user account information
             cursor.execute('''
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -64,8 +42,6 @@ class Database:
             )
             ''')
             
-            # ---------- Sessions Table ----------
-            # Stores active web sessions
             cursor.execute('''
             CREATE TABLE IF NOT EXISTS sessions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -79,8 +55,6 @@ class Database:
             )
             ''')
             
-            # ---------- VPN Sessions Table ----------
-            # Stores active VPN tunnel sessions
             cursor.execute('''
             CREATE TABLE IF NOT EXISTS vpn_sessions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -97,8 +71,6 @@ class Database:
             )
             ''')
             
-            # ---------- Traffic History Table ----------
-            # Logs all destination connections
             cursor.execute('''
             CREATE TABLE IF NOT EXISTS traffic_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -115,8 +87,6 @@ class Database:
             )
             ''')
             
-            # ---------- Quota Requests Table ----------
-            # Tracks quota purchase/request history
             cursor.execute('''
             CREATE TABLE IF NOT EXISTS quota_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -130,8 +100,6 @@ class Database:
             )
             ''')
             
-            # ---------- Admin Users Table ----------
-            # System administrators
             cursor.execute('''
             CREATE TABLE IF NOT EXISTS admin_users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,10 +111,8 @@ class Database:
             )
             ''')
             
-            # Create default admin if none exists
             cursor.execute("SELECT COUNT(*) FROM admin_users")
             if cursor.fetchone()[0] == 0:
-                # Default admin: username 'admin', password 'admin123'
                 salt = secrets.token_hex(16)
                 password_hash = hashlib.sha256((salt + 'admin123').encode()).hexdigest()
                 cursor.execute(
@@ -158,22 +124,7 @@ class Database:
             conn.commit()
             print(f"✓ Database initialized: {self.db_path}")
     
-    # ==================== User Operations ====================
-    
     def create_user(self, username, password, quota=None, bandwidth=None):
-        """
-        Create a new user account.
-        
-        Args:
-            username: Unique username
-            password: Plain text password (will be hashed)
-            quota: Total data limit in bytes (default: 2GB)
-            bandwidth: Speed limit in bytes/sec (default: 1MB/s)
-        
-        Returns:
-            int: User ID if successful, None if username exists
-        """
-        # Hash password with salt
         salt = secrets.token_hex(16)
         password_hash = hashlib.sha256((salt + password).encode()).hexdigest()
         
@@ -198,12 +149,6 @@ class Database:
                 return None
     
     def authenticate_user(self, username, password):
-        """
-        Authenticate a user with username and password.
-        
-        Returns:
-            dict: User data if authenticated and active, None otherwise
-        """
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
@@ -217,26 +162,21 @@ class Database:
             if not user:
                 return None
             
-            # Convert to dict for easier access
             user_dict = dict(user)
             
-            # Check if user is banned or inactive
             if not user_dict['is_active'] or user_dict['is_banned']:
                 print(f"✗ User {username} is {'banned' if user_dict['is_banned'] else 'inactive'}")
                 return None
             
-            # Verify password
             password_hash = hashlib.sha256((user_dict['salt'] + password).encode()).hexdigest()
             if password_hash != user_dict['password_hash']:
                 print(f"✗ Invalid password for {username}")
                 return None
             
-            # Check quota
             if user_dict['used_quota'] >= user_dict['total_quota']:
                 print(f"✗ User {username} has exhausted quota")
                 return None
             
-            # Update last login
             cursor.execute(
                 "UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = ?",
                 (user_dict['id'],)
@@ -246,7 +186,6 @@ class Database:
             return user_dict
     
     def get_user(self, user_id):
-        """Get user by ID."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM users WHERE id = ?", (user_id,))
@@ -254,7 +193,6 @@ class Database:
             return dict(user) if user else None
     
     def get_user_by_username(self, username):
-        """Get user by username."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM users WHERE username = ?", (username,))
@@ -262,7 +200,6 @@ class Database:
             return dict(user) if user else None
     
     def update_user_quota(self, user_id, used_bytes):
-        """Update user's used quota."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
@@ -271,7 +208,6 @@ class Database:
             )
             conn.commit()
             
-            # Check if quota exceeded
             cursor.execute(
                 "SELECT used_quota, total_quota FROM users WHERE id = ?",
                 (user_id,)
@@ -286,7 +222,6 @@ class Database:
                 print(f"⚠ User {user_id} has exhausted quota")
     
     def ban_user(self, user_id):
-        """Ban a user."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
@@ -297,7 +232,6 @@ class Database:
             print(f"✓ Banned user {user_id}")
     
     def unban_user(self, user_id):
-        """Unban a user."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
@@ -307,10 +241,8 @@ class Database:
             conn.commit()
             print(f"✓ Unbanned user {user_id}")
     
-    # ==================== Session Operations ====================
     
     def create_vpn_session(self, user_id, client_ip, client_port, session_token=None):
-        """Record a new VPN session."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
@@ -321,7 +253,6 @@ class Database:
             return cursor.lastrowid
     
     def end_vpn_session(self, session_id):
-        """End a VPN session."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
@@ -331,7 +262,6 @@ class Database:
             conn.commit()
     
     def get_active_vpn_sessions(self):
-        """Get all active VPN sessions."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
@@ -342,10 +272,8 @@ class Database:
             """)
             return [dict(row) for row in cursor.fetchall()]
     
-    # ==================== Traffic Logging ====================
     
     def log_traffic(self, user_id, dest_ip, dest_port, dest_domain, protocol, bytes_sent, bytes_recv=0, request_type=None):
-        """Log traffic history."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
@@ -356,7 +284,6 @@ class Database:
             conn.commit()
     
     def get_traffic_history(self, user_id=None, limit=100):
-        """Get traffic history for a user or all users."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             if user_id:
@@ -378,10 +305,8 @@ class Database:
                 """, (limit,))
             return [dict(row) for row in cursor.fetchall()]
     
-    # ==================== Quota Requests ====================
     
     def create_quota_request(self, user_id, amount):
-        """Create a new quota request."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
@@ -391,12 +316,10 @@ class Database:
             conn.commit()
             request_id = cursor.lastrowid
             
-            # Auto-approve for simplicity
             self.approve_quota_request(request_id, None)
             return request_id
     
     def approve_quota_request(self, request_id, admin_id=None):
-        """Approve a quota request and update user quota."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
@@ -408,19 +331,16 @@ class Database:
             
             user_id, amount = request
             
-            # Update quota request status
             cursor.execute("""
                 UPDATE quota_requests SET status = 'approved', processed_at = CURRENT_TIMESTAMP, approved_by = ?
                 WHERE id = ?
             """, (admin_id, request_id))
             
-            # Add quota to user
             cursor.execute(
                 "UPDATE users SET total_quota = total_quota + ? WHERE id = ?",
                 (amount, user_id)
             )
             
-            # Reactivate user if they were disabled
             cursor.execute(
                 "UPDATE users SET is_active = 1 WHERE id = ? AND used_quota < total_quota",
                 (user_id,)
@@ -431,7 +351,6 @@ class Database:
             return True
     
     def get_quota_requests(self, user_id=None, status=None):
-        """Get quota requests."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             if user_id and status:
@@ -450,10 +369,8 @@ class Database:
                 """)
             return [dict(row) for row in cursor.fetchall()]
     
-    # ==================== Admin Functions ====================
     
     def authenticate_admin(self, username, password):
-        """Authenticate admin user."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
@@ -474,7 +391,6 @@ class Database:
             return None
     
     def create_admin(self, username, password, role='admin'):
-        """Create a new admin user."""
         salt = secrets.token_hex(16)
         password_hash = hashlib.sha256((salt + password).encode()).hexdigest()
         
@@ -490,32 +406,25 @@ class Database:
             except sqlite3.IntegrityError:
                 return None
     
-    # ==================== Stats ====================
     
     def get_stats(self):
-        """Get overall system statistics."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             
             stats = {}
             
-            # Total users
             cursor.execute("SELECT COUNT(*) FROM users")
             stats['total_users'] = cursor.fetchone()[0]
             
-            # Active users
             cursor.execute("SELECT COUNT(*) FROM users WHERE is_active = 1")
             stats['active_users'] = cursor.fetchone()[0]
             
-            # Banned users
             cursor.execute("SELECT COUNT(*) FROM users WHERE is_banned = 1")
             stats['banned_users'] = cursor.fetchone()[0]
             
-            # Active VPN sessions
             cursor.execute("SELECT COUNT(*) FROM vpn_sessions WHERE is_active = 1")
             stats['active_sessions'] = cursor.fetchone()[0]
             
-            # Total traffic today
             cursor.execute("""
                 SELECT SUM(bytes_sent + bytes_received) 
                 FROM traffic_history 
@@ -524,7 +433,6 @@ class Database:
             total = cursor.fetchone()[0]
             stats['today_traffic'] = total or 0
             
-            # Total quota used
             cursor.execute("SELECT SUM(used_quota) FROM users")
             stats['total_used_quota'] = cursor.fetchone()[0] or 0
             

@@ -1,31 +1,22 @@
-#!/usr/bin/env python3
-# web_dashboard.py - Flask Web Dashboard
-
 from flask import Flask, render_template, request, redirect, url_for, jsonify, session, flash
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
 from database import Database
-from config import Config
+from server_config import Config
 import secrets
 import json
 from datetime import datetime, timedelta
 
-# Initialize Flask app
 app = Flask(__name__)
 app.secret_key = secrets.token_hex(32)
 
-# Initialize Login Manager
 login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = 'web_login'
 
-# Initialize database
 db = Database()
 
-# ==================== User Class for Flask-Login ====================
 
 class WebUser(UserMixin):
-    """User class for Flask-Login."""
-    
     def __init__(self, user_id, username, role='user'):
         self.id = user_id
         self.username = username
@@ -36,9 +27,7 @@ class WebUser(UserMixin):
 
 @login_manager.user_loader
 def load_user(user_id):
-    """Load user from database for Flask-Login."""
     try:
-        # CHECK ADMIN TABLE FIRST
         with db.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT id, username, role FROM admin_users WHERE id = ?", (int(user_id),))
@@ -46,7 +35,6 @@ def load_user(user_id):
             if admin:
                 return WebUser(admin[0], admin[1], 'admin')
         
-        # THEN CHECK REGULAR USERS
         user = db.get_user(int(user_id))
         if user:
             return WebUser(user['id'], user['username'])
@@ -56,10 +44,8 @@ def load_user(user_id):
         print(f"Load user error: {e}")
         return None
 
-# ==================== Helper Functions ====================
 
 def format_bytes(bytes_val):
-    """Format bytes to human readable string."""
     if bytes_val is None or bytes_val < 0:
         return "0 B"
     for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
@@ -69,16 +55,13 @@ def format_bytes(bytes_val):
     return f"{bytes_val:.2f} PB"
 
 def get_remaining_quota(user):
-    """Calculate remaining quota."""
     if not user:
         return 0
     return max(0, user['total_quota'] - user['used_quota'])
 
-# ==================== Web Routes ====================
 
 @app.route('/')
 def index():
-    """Redirect to login or dashboard."""
     if current_user.is_authenticated:
         if hasattr(current_user, 'is_admin') and current_user.is_admin():
             return redirect(url_for('admin_dashboard'))
@@ -87,7 +70,6 @@ def index():
 
 @app.route('/login', methods=['GET', 'POST'])
 def web_login():
-    """Login page."""
     if current_user.is_authenticated:
         return redirect(url_for('index'))
     
@@ -100,7 +82,6 @@ def web_login():
             flash('Please enter username and password', 'danger')
             return render_template('login.html')
         
-        # Try admin login FIRST
         admin = db.authenticate_admin(username, password)
         if admin:
             user = WebUser(admin['id'], admin['username'], 'admin')
@@ -108,7 +89,6 @@ def web_login():
             flash('Welcome Admin!', 'success')
             return redirect(url_for('admin_dashboard'))
         
-        # Try regular user login SECOND
         user = db.authenticate_user(username, password)
         if user:
             web_user = WebUser(user['id'], user['username'])
@@ -123,37 +103,29 @@ def web_login():
 @app.route('/logout')
 @login_required
 def logout():
-    """Logout user."""
     logout_user()
     flash('Logged out successfully', 'success')
     return redirect(url_for('web_login'))
 
-# ==================== Admin Dashboard ====================
 
 @app.route('/admin')
 @login_required
 def admin_dashboard():
-    """Admin dashboard."""
     if not hasattr(current_user, 'is_admin') or not current_user.is_admin():
         flash('Admin access required', 'danger')
         return redirect(url_for('user_portal'))
     
-    # Get all users
     with db.get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM users ORDER BY id")
         users = cursor.fetchall()
     
-    # Get active VPN sessions
     active_sessions = db.get_active_vpn_sessions()
     
-    # Get traffic history
     traffic = db.get_traffic_history(limit=50)
     
-    # Get system stats
     stats = db.get_stats()
     
-    # Get quota requests
     quota_requests = db.get_quota_requests()
     
     return render_template('dashboard.html',
@@ -168,7 +140,6 @@ def admin_dashboard():
 @app.route('/admin/users')
 @login_required
 def admin_users():
-    """User management page."""
     if not hasattr(current_user, 'is_admin') or not current_user.is_admin():
         return jsonify({'error': 'Unauthorized'}), 403
     
@@ -182,7 +153,6 @@ def admin_users():
 @app.route('/admin/api/users', methods=['GET'])
 @login_required
 def api_users():
-    """API endpoint for users list."""
     if not hasattr(current_user, 'is_admin') or not current_user.is_admin():
         return jsonify({'error': 'Unauthorized'}), 403
     
@@ -196,7 +166,6 @@ def api_users():
 @app.route('/admin/api/stats', methods=['GET'])
 @login_required
 def api_stats():
-    """API endpoint for system stats."""
     if not hasattr(current_user, 'is_admin') or not current_user.is_admin():
         return jsonify({'error': 'Unauthorized'}), 403
     
@@ -206,17 +175,13 @@ def api_stats():
 @app.route('/admin/kick/<int:user_id>', methods=['POST'])
 @login_required
 def admin_kick_user(user_id):
-    """Kick a user (force disconnect)."""
     if not hasattr(current_user, 'is_admin') or not current_user.is_admin():
         return jsonify({'error': 'Unauthorized'}), 403
     
-    # Find the user's VPN session
     sessions = db.get_active_vpn_sessions()
     for session in sessions:
         if session['user_id'] == user_id:
-            # End the session
             db.end_vpn_session(session['id'])
-            # Note: In real implementation, you'd also close the socket
             return jsonify({'success': True, 'message': 'User kicked'})
     
     return jsonify({'error': 'No active session found'}), 404
@@ -224,13 +189,11 @@ def admin_kick_user(user_id):
 @app.route('/admin/ban/<int:user_id>', methods=['POST'])
 @login_required
 def admin_ban_user(user_id):
-    """Ban a user."""
     if not hasattr(current_user, 'is_admin') or not current_user.is_admin():
         return jsonify({'error': 'Unauthorized'}), 403
     
     db.ban_user(user_id)
     
-    # Also kick them
     admin_kick_user(user_id)
     
     return jsonify({'success': True, 'message': 'User banned'})
@@ -238,7 +201,6 @@ def admin_ban_user(user_id):
 @app.route('/admin/unban/<int:user_id>', methods=['POST'])
 @login_required
 def admin_unban_user(user_id):
-    """Unban a user."""
     if not hasattr(current_user, 'is_admin') or not current_user.is_admin():
         return jsonify({'error': 'Unauthorized'}), 403
     
@@ -248,7 +210,6 @@ def admin_unban_user(user_id):
 @app.route('/admin/create_user', methods=['POST'])
 @login_required
 def admin_create_user():
-    """Create a new user."""
     if not hasattr(current_user, 'is_admin') or not current_user.is_admin():
         return jsonify({'error': 'Unauthorized'}), 403
     
@@ -269,7 +230,6 @@ def admin_create_user():
 @app.route('/admin/quota_requests', methods=['GET'])
 @login_required
 def admin_quota_requests():
-    """View and manage quota requests."""
     if not hasattr(current_user, 'is_admin') or not current_user.is_admin():
         return jsonify({'error': 'Unauthorized'}), 403
     
@@ -279,7 +239,6 @@ def admin_quota_requests():
 @app.route('/admin/approve_quota/<int:request_id>', methods=['POST'])
 @login_required
 def admin_approve_quota(request_id):
-    """Approve a quota request."""
     if not hasattr(current_user, 'is_admin') or not current_user.is_admin():
         return jsonify({'error': 'Unauthorized'}), 403
     
@@ -288,12 +247,10 @@ def admin_approve_quota(request_id):
         return jsonify({'success': True})
     return jsonify({'error': 'Request not found'}), 404
 
-# ==================== User Portal ====================
 
 @app.route('/portal')
 @login_required
 def user_portal():
-    """User portal page."""
     if hasattr(current_user, 'is_admin') and current_user.is_admin():
         return redirect(url_for('admin_dashboard'))
     
@@ -302,10 +259,8 @@ def user_portal():
         flash('User not found', 'danger')
         return redirect(url_for('logout'))
     
-    # Get user's quota requests
     requests = db.get_quota_requests(user_id=current_user.id)
     
-    # Get user's traffic history
     traffic = db.get_traffic_history(user_id=current_user.id, limit=20)
     
     return render_template('portal.html',
@@ -318,20 +273,17 @@ def user_portal():
 @app.route('/portal/request_quota', methods=['POST'])
 @login_required
 def portal_request_quota():
-    """Request additional quota."""
     amount = int(request.form.get('amount', 0))
     
     if amount <= 0:
         flash('Invalid amount', 'danger')
         return redirect(url_for('user_portal'))
     
-    # Create request
     db.create_quota_request(current_user.id, amount)
     flash(f'Quota request for {format_bytes(amount)} submitted and approved automatically', 'success')
     
     return redirect(url_for('user_portal'))
 
-# ==================== Error Handlers ====================
 
 @app.errorhandler(404)
 def not_found(e):
@@ -343,14 +295,10 @@ def server_error(e):
 
 @app.route('/favicon.ico')
 def favicon():
-    # Return a simple 1x1 transparent pixel or redirect
-    # Option 1: Redirect to a real icon
-    return '', 204  # No content, browser will stop requesting
+    return '', 204
 
-# ==================== Main ====================
 
 def main():
-    """Start the web server."""
     print("=" * 60)
     print("VPN WEB DASHBOARD")
     print("=" * 60)

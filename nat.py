@@ -1,6 +1,3 @@
-#!/usr/bin/env python3
-# nat.py - Network Address Translation for VPN server
-
 import socket
 import struct
 import threading
@@ -9,97 +6,49 @@ from collections import defaultdict
 import time
 
 class NATTable:
-    """
-    NAT (Network Address Translation) table for mapping client connections.
-    
-    When a client sends a packet through the VPN, the server needs to:
-    1. Remember which client sent the packet
-    2. Replace the source IP with the server's IP
-    3. Replace the source port with a new port
-    4. When response comes back, reverse the process
-    
-    This table stores all active mappings.
-    """
-    
     def __init__(self):
-        # Main mapping table
-        # Key: (client_ip, client_port, dest_ip, dest_port)
-        # Value: (server_port, timestamp, client_socket, client_id)
         self.table = {}
         
-        # Reverse lookup for responses
-        # Key: (server_ip, server_port, dest_ip, dest_port)
-        # Value: client_ip, client_port
         self.reverse_table = {}
         
-        # Port assignment counter
         self.next_port = 10000
         self.port_lock = threading.Lock()
         
-        # Timeout for stale entries (5 minutes)
         self.timeout = 300
         
-        # Cleanup thread
         self.cleanup_thread = threading.Thread(target=self._cleanup_loop, daemon=True)
         self.cleanup_thread.start()
+        
+        print("NAT: Initialized NAT table")
+        print("NAT: Port range starts at 10000")
+        print("NAT: Timeout for stale entries: 300 seconds")
     
     def add_entry(self, client_ip, client_port, dest_ip, dest_port, client_socket, client_id):
-        """
-        Add a new NAT mapping.
-        
-        Args:
-            client_ip: Client's source IP (from TUN)
-            client_port: Client's source port
-            dest_ip: Destination IP the client is connecting to
-            dest_port: Destination port
-            client_socket: Socket connected to client
-            client_id: User ID for tracking
-        
-        Returns:
-            int: New source port assigned by NAT
-        """
         with self.port_lock:
-            # Find unused port
             assigned_port = self.next_port
             self.next_port += 1
             if self.next_port > 65535:
                 self.next_port = 10000
         
-        # Create primary key
         key = (client_ip, client_port, dest_ip, dest_port)
         
-        # Store entry with timestamp
         entry = (assigned_port, time.time(), client_socket, client_id)
         self.table[key] = entry
         
-        # Create reverse lookup
-        # Server IP is obtained from the socket
         server_ip = client_socket.getsockname()[0]
         rev_key = (server_ip, assigned_port, dest_ip, dest_port)
         self.reverse_table[rev_key] = (client_ip, client_port)
         
         print(f"NAT: {client_ip}:{client_port} -> {dest_ip}:{dest_port} (port {assigned_port})")
+        
         return assigned_port
     
     def lookup(self, src_ip, src_port, dest_ip, dest_port):
-        """
-        Look up a NAT mapping for incoming packets.
-        
-        Args:
-            src_ip: Source IP of incoming packet (should be server IP)
-            src_port: Source port of incoming packet
-            dest_ip: Destination IP (should be server IP)
-            dest_port: Destination port of incoming packet
-        
-        Returns:
-            tuple: (client_ip, client_port, client_socket, client_id) or None
-        """
         rev_key = (src_ip, src_port, dest_ip, dest_port)
         
         if rev_key in self.reverse_table:
             client_ip, client_port = self.reverse_table[rev_key]
             
-            # Find the original entry to get socket and ID
             key = (client_ip, client_port, dest_ip, dest_port)
             if key in self.table:
                 _, _, client_socket, client_id = self.table[key]
@@ -108,72 +57,71 @@ class NATTable:
         return None
     
     def remove_entry(self, client_ip, client_port, dest_ip, dest_port):
-        """
-        Remove a NAT mapping when connection ends.
-        """
         key = (client_ip, client_port, dest_ip, dest_port)
+        
         if key in self.table:
             assigned_port, _, _, _ = self.table[key]
-            server_ip = '0.0.0.0'  # We'll find this from reverse table
             
-            # Remove from both tables
             del self.table[key]
             
-            # Find and remove reverse entry
-            for rk, rv in list(self.reverse_table.items()):
-                if rv == (client_ip, client_port):
-                    del self.reverse_table[rk]
+            for rev_key, rev_value in list(self.reverse_table.items()):
+                if rev_value == (client_ip, client_port):
+                    del self.reverse_table[rev_key]
                     break
             
             print(f"NAT: Removed entry for {client_ip}:{client_port}")
             return True
+        
         return False
     
     def _cleanup_loop(self):
-        """
-        Background thread to remove stale NAT entries.
-        """
+        print("NAT: Cleanup thread started (runs every 60 seconds)")
+        
         while True:
-            time.sleep(60)  # Check every minute
+            time.sleep(60)
             current_time = time.time()
             
             with self.port_lock:
-                # Find stale entries
                 stale_keys = []
                 for key, (_, timestamp, _, _) in self.table.items():
                     if current_time - timestamp > self.timeout:
                         stale_keys.append(key)
                 
-                # Remove stale entries
                 for key in stale_keys:
                     client_ip, client_port, dest_ip, dest_port = key
                     self.remove_entry(client_ip, client_port, dest_ip, dest_port)
                     
                 if stale_keys:
                     print(f"NAT: Cleaned up {len(stale_keys)} stale entries")
+    
+    def get_table_size(self):
+        return len(self.table)
+    
+    def print_table(self):
+        print("\n=== NAT TABLE ===")
+        print("Client IP:Port -> Dest IP:Port = Assigned Port")
+        print("-" * 50)
+        for key, value in self.table.items():
+            client_ip, client_port, dest_ip, dest_port = key
+            assigned_port, _, _, _ = value
+            print(f"{client_ip}:{client_port} -> {dest_ip}:{dest_port} = {assigned_port}")
+        print("=" * 50)
+        print(f"Total entries: {len(self.table)}")
+
 
 class PacketParser:
-    """
-    Parse and modify IP packets.
-    """
     
     @staticmethod
     def parse_ip_header(packet):
-        """
-        Parse IPv4 packet header.
         
-        Returns:
-            dict: Header fields
-        """
         if len(packet) < 20:
             return None
         
-        # First byte: version (4 bits) + IHL (4 bits)
         version = (packet[0] >> 4) & 0xF
         if version != 4:
-            return None  # Only IPv4
+            return None
         
-        ihl = (packet[0] & 0xF) * 4  # IP header length in bytes
+        ihl = (packet[0] & 0xF) * 4
         
         total_length = (packet[2] << 8) | packet[3]
         protocol = packet[9]
@@ -192,51 +140,68 @@ class PacketParser:
     
     @staticmethod
     def parse_tcp_udp_header(packet, ihl):
-        """
-        Parse TCP or UDP header.
-        """
+        
         if len(packet) < ihl + 8:
             return None
         
-        src_port = (packet[ihl] << 8) | packet[ihl+1]
-        dst_port = (packet[ihl+2] << 8) | packet[ihl+3]
+        protocol = packet[9]
+        data_offset = ihl
+        
+        if protocol == 6:
+            src_port = (packet[data_offset] << 8) | packet[data_offset+1]
+            dst_port = (packet[data_offset+2] << 8) | packet[data_offset+3]
+        elif protocol == 17:
+            src_port = (packet[data_offset] << 8) | packet[data_offset+1]
+            dst_port = (packet[data_offset+2] << 8) | packet[data_offset+3]
+        else:
+            return {'protocol': protocol}
         
         return {
+            'protocol': protocol,
             'src_port': src_port,
             'dst_port': dst_port
         }
     
     @staticmethod
     def modify_ip_addresses(packet, new_src_ip=None, new_dst_ip=None):
-        """
-        Modify source and/or destination IP in packet.
-        Returns modified packet.
-        """
+        
+        packet = bytearray(packet)
+        
         if new_src_ip:
-            # Convert IP string to bytes
             src_bytes = socket.inet_aton(new_src_ip)
-            packet = packet[:12] + src_bytes + packet[16:]
+            packet[12:16] = src_bytes
         
         if new_dst_ip:
             dst_bytes = socket.inet_aton(new_dst_ip)
-            packet = packet[:16] + dst_bytes + packet[20:]
+            packet[16:20] = dst_bytes
         
-        # Recalculate checksum
-        # Set checksum to 0 first
-        packet = packet[:10] + b'\x00\x00' + packet[12:]
-        # Recalculate (simplified - skip for now)
+        packet[10:12] = b'\x00\x00'
         
-        return packet
+        return bytes(packet)
     
     @staticmethod
     def modify_tcp_udp_ports(packet, ihl, new_src_port=None, new_dst_port=None):
-        """
-        Modify source and/or destination port in TCP/UDP header.
-        """
+        packet = bytearray(packet)
+        
         if new_src_port is not None:
-            packet = packet[:ihl] + struct.pack('!H', new_src_port) + packet[ihl+2:]
+            packet[ihl:ihl+2] = struct.pack('!H', new_src_port)
         
         if new_dst_port is not None:
-            packet = packet[:ihl+2] + struct.pack('!H', new_dst_port) + packet[ihl+4:]
+            packet[ihl+2:ihl+4] = struct.pack('!H', new_dst_port)
         
-        return packet
+        return bytes(packet)
+
+
+if __name__ == "__main__":
+    nat = NATTable()
+    print("\nTesting NAT table...")
+    
+    nat.add_entry('10.0.0.2', 12345, '8.8.8.8', 53, None, 1)
+    nat.add_entry('10.0.0.2', 54321, '1.1.1.1', 53, None, 1)
+    
+    nat.print_table()
+    
+    result = nat.lookup('192.168.134.130', 10000, '8.8.8.8', 53)
+    print(f"\nLookup result: {result}")
+    
+    print("\n✓ NAT test complete!")

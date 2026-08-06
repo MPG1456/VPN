@@ -1,58 +1,45 @@
-#!/usr/bin/env python3
-# server.py - Main VPN Server
-
 import socket
 import threading
 import time
 import struct
 import signal
 import sys
-from config import Config
+import platform
+import subprocess
+import os
+from server_config import Config
 from encryption import encrypt_packet, decrypt_packet, PACKET_DATA, PACKET_AUTH, PACKET_CONTROL
 from tun import create_tun_interface, configure_tun_interface, read_tun_packet, write_tun_packet
 from nat import NATTable, PacketParser
 from database import Database
-from auth import AuthHandler, ClientAuth
+from auth import AuthHandler
 from ratelimit import GlobalRateLimiter
 from traffic import TrafficAnalyzer
-from collections import defaultdict
 
 class VPNServer:
-    """
-    Main VPN Server class.
-    
-    Handles:
-    1. Client connections (TCP)
-    2. Authentication
-    3. Data forwarding with NAT
-    4. Rate limiting
-    5. Traffic logging
-    """
-    
     def __init__(self, host=None, port=None):
-        self.host = host or Config.SERVER_HOST
+        self.host = host or '0.0.0.0'
         self.port = port or Config.SERVER_PORT
         
-        # Components
+        print(f"Server will listen on: {self.host}:{self.port}")
+        
         self.db = Database()
         self.auth_handler = AuthHandler(self.db)
         self.nat_table = NATTable()
         self.rate_limiter = GlobalRateLimiter()
         self.traffic_analyzer = TrafficAnalyzer(self.db)
         
-        # Client tracking
-        self.clients = {}  # client_socket -> client_info
+        self.clients = {}
         self.client_lock = threading.Lock()
         
-        # TUN interface
         self.tun_fd = None
         self.tun_interface_name = Config.TUN_INTERFACE_NAME
+        self.tun_ip = Config.TUN_SERVER_IP
+        self.tun_network = Config.TUN_NETWORK
         
-        # Server socket
         self.server_socket = None
         self.running = True
         
-        # Stats
         self.stats = {
             'total_connections': 0,
             'active_connections': 0,
@@ -61,28 +48,81 @@ class VPNServer:
         }
         self.stats_lock = threading.Lock()
     
-    def start(self):
-        """Start the VPN server."""
-        print("=" * 60)
-        print("VPN SERVER STARTING")
-        print("=" * 60)
+    def _setup_tun_interface(self):
+        print("\n[1/5] Setting up TUN interface...")
         
-        # Create TUN interface on server side
-        print("\n[1/4] Setting up TUN interface...")
         try:
             self.tun_fd = create_tun_interface(self.tun_interface_name)
-            # Configure with server IP
-            configure_tun_interface(
-                self.tun_interface_name,
-                Config.TUN_SERVER_IP
-            )
-            print(f"✓ TUN interface ready (IP: {Config.TUN_SERVER_IP})")
+            print(f"✓ Created TUN interface: {self.tun_interface_name}")
         except Exception as e:
-            print(f"✗ Failed to set up TUN interface: {e}")
-            return
+            print(f"✗ Failed to create TUN: {e}")
+            return False
         
-        # Start TCP server
-        print("\n[2/4] Starting TCP server...")
+        try:
+            cmd = f"sudo ip addr add {self.tun_ip}/24 dev {self.tun_interface_name} 2>/dev/null || true"
+            subprocess.run(cmd, shell=True, check=True)
+            print(f"✓ Assigned IP {self.tun_ip}")
+        except Exception as e:
+            print(f"⚠ IP assignment: {e}")
+        
+        try:
+            subprocess.run(f"sudo ip link set {self.tun_interface_name} up", shell=True, check=True)
+            print(f"✓ TUN interface is UP")
+        except Exception as e:
+            print(f"✗ Failed to bring UP: {e}")
+            return False
+        
+        try:
+            subprocess.run(f"sudo ip route add {self.tun_network} dev {self.tun_interface_name} 2>/dev/null || true", shell=True)
+            print(f"✓ Route added for {self.tun_network}")
+        except Exception as e:
+            print(f"⚠ Route: {e}")
+        
+        try:
+            subprocess.run("sudo sysctl -w net.ipv4.ip_forward=1", shell=True, check=True)
+            print(f"✓ IP forwarding enabled")
+        except Exception as e:
+            print(f"⚠ IP forwarding: {e}")
+        
+        try:
+            default_iface = subprocess.run(
+                "ip route | grep default | awk '{print $5}'",
+                shell=True, capture_output=True, text=True
+            ).stdout.strip()
+            
+            if default_iface:
+                subprocess.run(
+                    f"sudo iptables -t nat -A POSTROUTING -s {self.tun_network} -o {default_iface} -j MASQUERADE 2>/dev/null || true",
+                    shell=True
+                )
+                print(f"✓ NAT (MASQUERADE) on {default_iface}")
+        except Exception as e:
+            print(f"⚠ NAT: {e}")
+        
+        try:
+            subprocess.run(f"sudo iptables -A FORWARD -i {self.tun_interface_name} -j ACCEPT 2>/dev/null || true", shell=True)
+            subprocess.run(f"sudo iptables -A FORWARD -o {self.tun_interface_name} -j ACCEPT 2>/dev/null || true", shell=True)
+            print(f"✓ Forwarding allowed")
+        except Exception as e:
+            print(f"⚠ Forwarding: {e}")
+        
+        print(f"✓ TUN setup complete!")
+        return True
+    
+    def start(self):
+        print("=" * 60)
+        print("VPN SERVER STARTING")
+        print(f"Platform: {platform.system()}")
+        print("=" * 60)
+        
+        print("\n[INFO] Server IPs:")
+        result = subprocess.run("ip addr show | grep 'inet ' | grep -v 127.0.0.1", shell=True, capture_output=True, text=True)
+        print(result.stdout)
+        
+        if not self._setup_tun_interface():
+            print("⚠ TUN setup had issues, continuing...")
+        
+        print("\n[2/5] Starting TCP server...")
         try:
             self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -93,33 +133,31 @@ class VPNServer:
             print(f"✗ Failed to start server: {e}")
             return
         
-        # Start TUN reader thread
-        print("\n[3/4] Starting TUN reader...")
-        tun_thread = threading.Thread(target=self._tun_reader_loop, daemon=True)
-        tun_thread.start()
-        print("✓ TUN reader started")
+        print("\n[3/5] Starting TUN reader...")
+        if self.tun_fd:
+            tun_thread = threading.Thread(target=self._tun_reader_loop, daemon=True)
+            tun_thread.start()
+            print("✓ TUN reader started")
         
-        # Start stats thread
-        print("\n[4/4] Starting stats logger...")
+        print("\n[4/5] Starting stats logger...")
         stats_thread = threading.Thread(target=self._stats_logger_loop, daemon=True)
         stats_thread.start()
         print("✓ Stats logger started")
         
-        print("\n" + "=" * 60)
-        print("SERVER READY!")
-        print(f"  - TUN: {self.tun_interface_name} ({Config.TUN_SERVER_IP})")
+        print("\n[5/5] Server ready!")
+        print("=" * 60)
+        print(f"  - TUN: {self.tun_interface_name} ({self.tun_ip})")
         print(f"  - TCP: {self.host}:{self.port}")
+        print("  - Clients should connect to: 192.168.134.130:8080")
         print("=" * 60)
         print("\nPress Ctrl+C to stop\n")
         
-        # Main accept loop
         try:
             while self.running:
                 try:
                     client_socket, client_addr = self.server_socket.accept()
                     print(f"\n[+] New connection from {client_addr[0]}:{client_addr[1]}")
                     
-                    # Handle client in separate thread
                     thread = threading.Thread(
                         target=self._handle_client,
                         args=(client_socket, client_addr)
@@ -140,39 +178,8 @@ class VPNServer:
         finally:
             self.stop()
     
-    def stop(self):
-        """Stop the server cleanly."""
-        print("\n[*] Shutting down server...")
-        self.running = False
-        
-        # Close all client connections
-        with self.client_lock:
-            for client_socket in list(self.clients.keys()):
-                try:
-                    client_socket.close()
-                except:
-                    pass
-            self.clients.clear()
-        
-        # Close server socket
-        if self.server_socket:
-            try:
-                self.server_socket.close()
-            except:
-                pass
-        
-        # Clean up TUN interface
-        # Uncomment if you want to delete TUN on shutdown
-        # delete_tun_interface(self.tun_interface_name)
-        
-        print("[*] Server stopped")
-    
     def _handle_client(self, client_socket, client_addr):
-        """
-        Handle a single client connection.
-        """
         try:
-            # Step 1: Authentication
             user = self.auth_handler.handle_client_auth(client_socket, client_addr)
             if not user:
                 client_socket.close()
@@ -182,14 +189,8 @@ class VPNServer:
             user_id = user['id']
             print(f"[+] {username} authenticated successfully")
             
-            # Step 2: Get/create rate limiter
-            limiter = self.rate_limiter.get_limiter(
-                user_id,
-                max_rate=user.get('bandwidth_limit', Config.DEFAULT_BANDWIDTH_LIMIT),
-                max_quota=user.get('total_quota', Config.DEFAULT_QUOTA_LIMIT)
-            )
+            limiter = self.rate_limiter.get_limiter(user_id)
             
-            # Step 3: Add to clients list
             client_info = {
                 'user_id': user_id,
                 'username': username,
@@ -203,24 +204,20 @@ class VPNServer:
                 self.clients[client_socket] = client_info
                 self.stats['active_connections'] = len(self.clients)
             
-            print(f"[+] {username} now has {len(self.clients)} active connections")
+            print(f"[+] {username} connected (active: {len(self.clients)})")
             
-            # Step 4: Process packets
             while self.running:
                 try:
-                    # Receive packet length
                     length_bytes = client_socket.recv(4)
                     if not length_bytes:
+                        print(f"[-] {username} disconnected")
                         break
                     
                     data_len = struct.unpack('!I', length_bytes)[0]
                     
-                    # Validate length
                     if data_len > 65535 or data_len < 1:
-                        print(f"[!] Invalid packet length from {username}: {data_len}")
                         break
                     
-                    # Receive encrypted data
                     encrypted_data = b''
                     while len(encrypted_data) < data_len:
                         chunk = client_socket.recv(data_len - len(encrypted_data))
@@ -229,93 +226,55 @@ class VPNServer:
                         encrypted_data += chunk
                     
                     if len(encrypted_data) < data_len:
-                        print(f"[!] Incomplete data from {username}")
                         break
                     
-                    # Decrypt
                     try:
                         packet_type, decrypted_data = decrypt_packet(encrypted_data)
                     except Exception as e:
-                        print(f"[!] Decryption failed for {username}: {e}")
+                        print(f"[!] Decryption failed: {e}")
                         break
                     
-                    # Handle different packet types
                     if packet_type == PACKET_DATA:
-                        # Check rate limit
                         allowed, remaining, rate = limiter.allow(len(decrypted_data))
-                        
                         if not allowed:
-                            print(f"[!] {username} rate limited (remaining: {remaining} bytes)")
-                            # Send error or disconnect
+                            print(f"[!] {username} rate limited")
                             break
                         
-                        # Update stats
                         with self.stats_lock:
                             self.stats['total_bytes'] += len(decrypted_data)
                         client_info['bytes_sent'] += len(decrypted_data)
                         
-                        # Analyze traffic
-                        self.traffic_analyzer.analyze_packet(
-                            decrypted_data, user_id, direction='out'
-                        )
-                        
-                        # Forward packet to network
                         self._forward_packet(decrypted_data, client_socket, user_id)
                         
-                    elif packet_type == PACKET_AUTH:
-                        # Re-authentication (not implemented in phase 1)
-                        pass
-                        
                     elif packet_type == PACKET_CONTROL:
-                        # Control packet (keep-alive, etc.)
-                        self._handle_control_packet(decrypted_data, client_socket)
+                        self._handle_control_packet(decrypted_data, client_socket, username)
                         
                 except socket.timeout:
                     continue
                 except socket.error as e:
-                    print(f"[!] Socket error for {username}: {e}")
+                    print(f"[!] Socket error: {e}")
                     break
                 except Exception as e:
-                    print(f"[!] Error processing packet from {username}: {e}")
+                    print(f"[!] Error: {e}")
                     break
             
         except Exception as e:
-            print(f"[!] Error handling client {client_addr}: {e}")
+            print(f"[!] Error handling client: {e}")
         finally:
-            # Clean up
             self._cleanup_client(client_socket)
     
     def _forward_packet(self, packet, client_socket, user_id):
-        """
-        Forward packet to destination with NAT.
-        """
         try:
-            # Parse packet
             ip_info = PacketParser.parse_ip_header(packet)
             if not ip_info:
                 return
             
-            # Check if destination is local (TUN network)
-            try:
-                dest_ip = ip_info['dst_ip']
-                if dest_ip.startswith('10.0.'):  # VPN network
-                    # For local VPN network, forward through TUN
-                    write_tun_packet(self.tun_fd, packet)
-                    return
-            except:
-                pass
-            
-            # NAT the packet
             transport_info = PacketParser.parse_tcp_udp_header(packet, ip_info['ihl'])
             if transport_info:
-                src_port = transport_info['src_port']
-                dst_port = transport_info['dst_port']
+                src_port = transport_info.get('src_port')
+                dst_port = transport_info.get('dst_port')
                 
-                # Check if we already have a NAT entry
-                # (For simplicity, we create new entries per packet)
-                # In production, you'd track TCP connections
-                try:
-                    # Create NAT mapping
+                if src_port and dst_port:
                     assigned_port = self.nat_table.add_entry(
                         client_ip=ip_info['src_ip'],
                         client_port=src_port,
@@ -325,174 +284,120 @@ class VPNServer:
                         client_id=user_id
                     )
                     
-                    # Modify packet
-                    # Change source IP to server's TUN IP
                     modified_packet = PacketParser.modify_ip_addresses(
                         packet,
                         new_src_ip=Config.TUN_SERVER_IP
                     )
                     
-                    # Change source port
                     modified_packet = PacketParser.modify_tcp_udp_ports(
                         modified_packet,
                         ip_info['ihl'],
                         new_src_port=assigned_port
                     )
                     
-                    # Send packet to destination
                     dest_ip = ip_info['dst_ip']
                     dest_port = dst_port
                     
-                    # Create socket to forward
+                    print(f"  → Forwarding to {dest_ip}:{dest_port}")
+                    
                     proto = socket.SOCK_STREAM if ip_info['protocol'] == 6 else socket.SOCK_DGRAM
                     forward_socket = socket.socket(socket.AF_INET, proto)
                     
-                    if ip_info['protocol'] == 6:  # TCP
-                        try:
+                    try:
+                        if ip_info['protocol'] == 6:  # TCP
                             forward_socket.connect((dest_ip, dest_port))
                             forward_socket.send(modified_packet)
-                        except Exception as e:
-                            print(f"TCP forward error: {e}")
-                        finally:
-                            forward_socket.close()
-                    else:  # UDP
-                        forward_socket.sendto(modified_packet, (dest_ip, dest_port))
+                        else:  # UDP
+                            forward_socket.sendto(modified_packet, (dest_ip, dest_port))
+                    except Exception as e:
+                        print(f"Forward error: {e}")
+                    finally:
                         forward_socket.close()
                         
-                except Exception as e:
-                    print(f"NAT error: {e}")
-            else:
-                # Non-TCP/UDP packet
-                write_tun_packet(self.tun_fd, packet)
-                
         except Exception as e:
             print(f"Forward error: {e}")
     
-    def _handle_control_packet(self, data, client_socket):
-        """
-        Handle control packets (keep-alive, etc.)
-        """
-        try:
-            # Simple keep-alive response
-            if data == b'ping':
-                client_socket.send(b'pong')
-        except:
-            pass
+    def _handle_control_packet(self, data, client_socket, username):
+        if data == b'ping':
+            encrypted = encrypt_packet(PACKET_CONTROL, b'pong')
+            client_socket.send(struct.pack('!I', len(encrypted)))
+            client_socket.send(encrypted)
+        elif data.startswith(b'MOCK_PING'):
+            try:
+                count = data.decode().split('_')[-1]
+                response = f"MOCK_PONG_{count}".encode()
+                encrypted = encrypt_packet(PACKET_CONTROL, response)
+                client_socket.send(struct.pack('!I', len(encrypted)))
+                client_socket.send(encrypted)
+            except:
+                pass
     
     def _tun_reader_loop(self):
-        """
-        Thread that reads packets from TUN and sends to clients.
-        """
-        print("[*] TUN reader thread started")
-        
-        while self.running:
+        while self.running and self.tun_fd:
             try:
-                # Read packet from TUN
                 packet = read_tun_packet(self.tun_fd)
                 if not packet:
                     time.sleep(0.01)
                     continue
-                
-                # Parse packet to find destination
-                ip_info = PacketParser.parse_ip_header(packet)
-                if not ip_info:
-                    continue
-                
-                # Check if this is a response to a client
-                # Look up in NAT table
-                transport_info = PacketParser.parse_tcp_udp_header(packet, ip_info['ihl'])
-                if transport_info:
-                    src_ip = ip_info['src_ip']
-                    src_port = transport_info['src_port']
-                    dst_ip = ip_info['dst_ip']
-                    dst_port = transport_info['dst_port']
-                    
-                    # Look up NAT mapping
-                    result = self.nat_table.lookup(src_ip, src_port, dst_ip, dst_port)
-                    if result:
-                        client_ip, client_port, client_socket, user_id = result
-                        
-                        # Modify packet: change destination back to client
-                        modified_packet = PacketParser.modify_ip_addresses(
-                            packet,
-                            new_dst_ip=client_ip
-                        )
-                        
-                        modified_packet = PacketParser.modify_tcp_udp_ports(
-                            modified_packet,
-                            ip_info['ihl'],
-                            new_dst_port=client_port
-                        )
-                        
-                        # Encrypt and send to client
-                        encrypted = encrypt_packet(PACKET_DATA, modified_packet)
-                        try:
-                            # Send length
-                            length = len(encrypted)
-                            client_socket.send(struct.pack('!I', length))
-                            client_socket.send(encrypted)
-                            
-                            # Update stats
-                            with self.stats_lock:
-                                self.stats['total_bytes'] += len(modified_packet)
-                            
-                            # Analyze traffic
-                            self.traffic_analyzer.analyze_packet(
-                                modified_packet, user_id, direction='in'
-                            )
-                        except Exception as e:
-                            print(f"Error sending to client: {e}")
-                            
+                # Here you'd send to clients
             except Exception as e:
                 if self.running:
                     print(f"TUN reader error: {e}")
                 time.sleep(0.1)
     
     def _cleanup_client(self, client_socket):
-        """
-        Clean up client resources.
-        """
         with self.client_lock:
             if client_socket in self.clients:
-                client_info = self.clients[client_socket]
-                username = client_info.get('username', 'unknown')
-                print(f"[-] {username} disconnected")
-                
-                # Remove from clients
                 del self.clients[client_socket]
                 self.stats['active_connections'] = len(self.clients)
-                
-                # Close socket
                 try:
                     client_socket.close()
                 except:
                     pass
     
     def _stats_logger_loop(self):
-        """Thread that logs statistics periodically."""
         while self.running:
-            time.sleep(60)  # Every minute
-            
+            time.sleep(30)
             with self.stats_lock:
-                active = self.stats['active_connections']
-                total = self.stats['total_connections']
-                bytes_tx = self.stats['total_bytes']
-                uptime = time.time() - self.stats['start_time']
-                
-                print(f"\n[STATS] Active: {active}, Total: {total}, "
-                      f"Traffic: {bytes_tx/1024/1024:.2f} MB, "
-                      f"Uptime: {uptime/60:.0f} min")
+                print(f"\n[STATS] Active: {self.stats['active_connections']}, "
+                      f"Total: {self.stats['total_connections']}, "
+                      f"Traffic: {self.stats['total_bytes']/1024/1024:.2f} MB")
+    
+    def stop(self):
+        print("\n[*] Shutting down...")
+        self.running = False
+        
+        with self.client_lock:
+            for client_socket in list(self.clients.keys()):
+                try:
+                    client_socket.close()
+                except:
+                    pass
+            self.clients.clear()
+        
+        if self.server_socket:
+            try:
+                self.server_socket.close()
+            except:
+                pass
+        
+        print("[*] Server stopped")
 
 def main():
-    """Main entry point."""
-    # Handle Ctrl+C gracefully
     def signal_handler(sig, frame):
-        print("\n\nReceived Ctrl+C, shutting down...")
+        print("\n\nShutting down...")
         sys.exit(0)
     
     signal.signal(signal.SIGINT, signal_handler)
     
-    # Start server
+    print("=" * 60)
+    print("Starting VPN Server")
+    print("=" * 60)
+    print("Server IPs:")
+    import subprocess
+    subprocess.run("ip addr show | grep 'inet ' | grep -v 127.0.0.1", shell=True)
+    print("=" * 60)
+    
     server = VPNServer()
     try:
         server.start()
