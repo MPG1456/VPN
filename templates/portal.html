@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>User Portal</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
+            background: #f5f7fa;
+            min-height: 100vh;
+        }
+        
+        .navbar {
+            background: #2c3e50;
+            color: white;
+            padding: 16px 32px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        
+        .navbar-brand {
+            font-size: 20px;
+            font-weight: 700;
+        }
+        
+        .navbar-brand span {
+            color: #3498db;
+        }
+        
+        .navbar-right {
+            display: flex;
+            align-items: center;
+            gap: 20px;
+        }
+        
+        .navbar-right a {
+            color: white;
+            text-decoration: none;
+            padding: 8px 16px;
+            border-radius: 6px;
+        }
+        
+        .navbar-right a:hover {
+            background: rgba(255,255,255,0.1);
+        }
+        
+        .container {
+            max-width: 900px;
+            margin: 0 auto;
+            padding: 24px;
+        }
+        
+        .card {
+            background: white;
+            border-radius: 12px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+            padding: 24px;
+            margin-bottom: 24px;
+        }
+        
+        .card-title {
+            font-size: 18px;
+            font-weight: 600;
+            margin-bottom: 16px;
+            color: #2c3e50;
+        }
+        
+        .info-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 16px;
+        }
+        
+        .info-item {
+            padding: 12px;
+            background: #f8f9fa;
+            border-radius: 8px;
+        }
+        
+        .info-item .label {
+            font-size: 12px;
+            color: #888;
+            text-transform: uppercase;
+        }
+        
+        .info-item .value {
+            font-size: 18px;
+            font-weight: 600;
+            color: #2c3e50;
+        }
+        
+        .quota-bar {
+            background: #e9ecef;
+            height: 30px;
+            border-radius: 15px;
+            overflow: hidden;
+            margin: 16px 0;
+        }
+        
+        .quota-fill {
+            height: 100%;
+            transition: width 0.8s;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: white;
+            font-size: 13px;
+            font-weight: 600;
+        }
+        
+        .quota-fill.green {
+            background: linear-gradient(90deg, #28a745, #20c997);
+        }
+        
+        .quota-fill.yellow {
+            background: linear-gradient(90deg, #ffc107, #fd7e14);
+        }
+        
+        .quota-fill.red {
+            background: linear-gradient(90deg, #dc3545, #e74c3c);
+        }
+        
+        table {
+            width: 100%;
+            border-collapse: collapse;
+        }
+        
+        th, td {
+            padding: 10px 14px;
+            text-align: left;
+            border-bottom: 1px solid #e9ecef;
+            font-size: 14px;
+        }
+        
+        th {
+            font-weight: 600;
+            color: #495057;
+            background: #f8f9fa;
+        }
+        
+        .btn {
+            padding: 10px 24px;
+            border: none;
+            border-radius: 8px;
+            font-size: 15px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.3s;
+        }
+        
+        .btn-primary {
+            background: #007bff;
+            color: white;
+        }
+        
+        .btn-primary:hover {
+            background: #0069d9;
+        }
+        
+        .btn-success {
+            background: #28a745;
+            color: white;
+        }
+        
+        .btn-success:hover {
+            background: #218838;
+        }
+        
+        .status-active {
+            color: #28a745;
+            font-weight: 600;
+        }
+        
+        .status-banned {
+            color: #dc3545;
+            font-weight: 600;
+        }
+        
+        .status-exhausted {
+            color: #fd7e14;
+            font-weight: 600;
+        }
+        
+        .form-group {
+            margin-bottom: 16px;
+        }
+        
+        .form-group label {
+            display: block;
+            font-weight: 500;
+            margin-bottom: 4px;
+        }
+        
+        .form-group input,
+        .form-group select {
+            padding: 10px 12px;
+            border: 1px solid #ddd;
+            border-radius: 6px;
+            width: 200px;
+        }
+        
+        .form-row {
+            display: flex;
+            gap: 12px;
+            align-items: flex-end;
+        }
+        
+        .empty-state {
+            text-align: center;
+            padding: 32px;
+            color: #888;
+        }
+        
+        .alert {
+            padding: 12px 16px;
+            border-radius: 8px;
+            margin-bottom: 16px;
+        }
+        
+        .alert-success {
+            background: #d4edda;
+            color: #155724;
+        }
+        
+        .alert-danger {
+            background: #f8d7da;
+            color: #721c24;
+        }
+        
+        @media (max-width: 600px) {
+            .navbar {
+                flex-direction: column;
+                gap: 12px;
+                padding: 16px;
+            }
+            
+            .info-grid {
+                grid-template-columns: 1fr;
+            }
+            
+            .form-row {
+                flex-direction: column;
+            }
+            
+            .form-group input,
+            .form-group select {
+                width: 100%;
+            }
+        }
+    </style>
+</head>
+<body>
+    <nav class="navbar">
+        <div class="navbar-brand">🔒 VPN <span>Portal</span></div>
+        <div class="navbar-right">
+            <span>👤 {{ current_user.username }}</span>
+            <a href="{{ url_for('logout') }}">Logout</a>
+        </div>
+    </nav>
+    
+    <div class="container">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                {% for category, message in messages %}
+                    <div class="alert alert-{{ category }}">{{ message }}</div>
+                {% endfor %}
+            {% endif %}
+        {% endwith %}
+        
+        <!-- Account Info -->
+        <div class="card">
+            <div class="card-title">📊 Account Overview</div>
+            
+            <div class="info-grid">
+                <div class="info-item">
+                    <div class="label">Username</div>
+                    <div class="value">{{ user.username }}</div>
+                </div>
+                <div class="info-item">
+                    <div class="label">Status</div>
+                    <div class="value">
+                        {% if user.is_banned %}
+                            <span class="status-banned">🚫 Banned</span>
+                        {% elif user.used_quota >= user.total_quota %}
+                            <span class="status-exhausted">⚠️ Quota Exhausted</span>
+                        {% elif user.is_active %}
+                            <span class="status-active">✅ Active</span>
+                        {% else %}
+                            <span class="status-exhausted">⏸️ Inactive</span>
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
+            
+            <div style="margin-top: 16px;">
+                <div style="display: flex; justify-content: space-between; margin-bottom: 4px;">
+                    <span>Quota Usage</span>
+                    <span>{{ format_bytes(user.used_quota) }} / {{ format_bytes(user.total_quota) }}</span>
+                </div>
+                {% set pct = (user.used_quota / user.total_quota * 100) if user.total_quota > 0 else 0 %}
+                {% if pct > 90 %}
+                    {% set bar_class = 'red' %}
+                {% elif pct > 70 %}
+                    {% set bar_class = 'yellow' %}
+                {% else %}
+                    {% set bar_class = 'green' %}
+                {% endif %}
+                <div class="quota-bar">
+                    <div class="quota-fill {{ bar_class }}" style="width: {{ pct }}%;">
+                        {{ "%.1f"|format(pct) }}%
+                    </div>
+                </div>
+                <div style="text-align: right; font-size: 14px; color: #888;">
+                    Remaining: {{ format_bytes(remaining_quota) }}
+                </div>
+            </div>
+        </div>
+        
+        <!-- Request Quota -->
+        <div class="card">
+            <div class="card-title">📈 Request More Quota</div>
+            <form method="POST" action="{{ url_for('portal_request_quota') }}">
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Amount (bytes)</label>
+                        <input type="number" name="amount" min="1048576" step="1048576" value="1048576" required>
+                    </div>
+                    <div>
+                        <button type="submit" class="btn btn-success">Request Quota</button>
+                    </div>
+                </div>
+                <small style="color: #888;">Minimum: 1 MB (1,048,576 bytes)</small>
+            </form>
+        </div>
+        
+        <!-- Traffic History -->
+        <div class="card">
+            <div class="card-title">🌐 Recent Activity</div>
+            {% if traffic %}
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Time</th>
+                            <th>Destination</th>
+                            <th>Domain</th>
+                            <th>Bytes</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for t in traffic %}
+                            <tr>
+                                <td>{{ t.timestamp[:19] }}</td>
+                                <td>{{ t.dest_ip }}:{{ t.dest_port or 'N/A' }}</td>
+                                <td>{{ t.dest_domain or '-' }}</td>
+                                <td>{{ format_bytes(t.bytes_sent or 0) }}</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            {% else %}
+                <div class="empty-state">No traffic recorded yet</div>
+            {% endif %}
+        </div>
+        
+        <!-- Quota Requests -->
+        <div class="card">
+            <div class="card-title">📋 Quota Requests</div>
+            {% if requests %}
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Date</th>
+                            <th>Amount</th>
+                            <th>Status</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for req in requests %}
+                            <tr>
+                                <td>{{ req.created_at[:19] }}</td>
+                                <td>{{ format_bytes(req.requested_amount) }}</td>
+                                <td>
+                                    {% if req.status == 'approved' %}
+                                        <span style="color: #28a745;">✅ Approved</span>
+                                    {% elif req.status == 'pending' %}
+                                        <span style="color: #ffc107;">⏳ Pending</span>
+                                    {% else %}
+                                        <span style="color: #dc3545;">❌ {{ req.status }}</span>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            {% else %}
+                <div class="empty-state">No quota requests</div>
+            {% endif %}
+        </div>
+    </div>
+</body>
+</html>
