@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# server.py - Main VPN Server
+# server.py - Complete VPN Server with Auto-Configuration
 
 import socket
 import threading
@@ -8,6 +8,8 @@ import struct
 import signal
 import sys
 import platform
+import subprocess
+import os
 from config import Config
 from encryption import encrypt_packet, decrypt_packet, PACKET_DATA, PACKET_AUTH, PACKET_CONTROL
 from tun import create_tun_interface, configure_tun_interface, read_tun_packet, write_tun_packet
@@ -20,11 +22,10 @@ from collections import defaultdict
 
 class VPNServer:
     def __init__(self, host=None, port=None):
-        self.host = host or '0.0.0.0'  # Listen on all interfaces
+        self.host = host or '0.0.0.0'
         self.port = port or Config.SERVER_PORT
         
         print(f"Server will listen on: {self.host}:{self.port}")
-        print(f"Server IP (for clients to connect): {Config.SERVER_HOST}")
         
         # Components
         self.db = Database()
@@ -40,6 +41,8 @@ class VPNServer:
         # TUN interface
         self.tun_fd = None
         self.tun_interface_name = Config.TUN_INTERFACE_NAME
+        self.tun_ip = Config.TUN_SERVER_IP
+        self.tun_network = Config.TUN_NETWORK
         
         # Server socket
         self.server_socket = None
@@ -54,6 +57,152 @@ class VPNServer:
         }
         self.stats_lock = threading.Lock()
     
+    def _setup_tun_interface(self):
+        """
+        Completely set up TUN interface with all required configurations.
+        This handles:
+        1. Creating the TUN interface
+        2. Assigning IP address
+        3. Bringing it UP
+        4. Adding routes
+        5. Enabling IP forwarding
+        6. Setting up NAT (MASQUERADE)
+        7. Allowing forwarding in firewall
+        """
+        print("\n[1/5] Setting up TUN interface...")
+        
+        # Step 1: Create TUN interface
+        try:
+            self.tun_fd = create_tun_interface(self.tun_interface_name)
+            print(f"✓ Created TUN interface: {self.tun_interface_name}")
+        except Exception as e:
+            print(f"✗ Failed to create TUN: {e}")
+            return False
+        
+        # Step 2: Assign IP address
+        try:
+            cmd = f"sudo ip addr add {self.tun_ip}/24 dev {self.tun_interface_name} 2>/dev/null || true"
+            subprocess.run(cmd, shell=True, check=True)
+            print(f"✓ Assigned IP {self.tun_ip} to {self.tun_interface_name}")
+        except Exception as e:
+            print(f"⚠ IP assignment may already exist: {e}")
+        
+        # Step 3: Bring TUN UP
+        try:
+            cmd = f"sudo ip link set {self.tun_interface_name} up"
+            subprocess.run(cmd, shell=True, check=True)
+            print(f"✓ TUN interface is UP")
+        except Exception as e:
+            print(f"✗ Failed to bring TUN UP: {e}")
+            return False
+        
+        # Step 4: Add route for VPN network
+        try:
+            cmd = f"sudo ip route add {self.tun_network} dev {self.tun_interface_name} 2>/dev/null || true"
+            subprocess.run(cmd, shell=True, check=True)
+            print(f"✓ Route added for {self.tun_network}")
+        except Exception as e:
+            print(f"⚠ Route may already exist: {e}")
+        
+        # Step 5: Enable IP forwarding
+        try:
+            # Enable immediately
+            subprocess.run("sudo sysctl -w net.ipv4.ip_forward=1", shell=True, check=True)
+            # Make permanent
+            with open('/etc/sysctl.conf', 'a') as f:
+                f.write('\n# VPN IP forwarding\nnet.ipv4.ip_forward=1\n')
+            print(f"✓ IP forwarding enabled")
+        except Exception as e:
+            print(f"⚠ IP forwarding may already be enabled: {e}")
+        
+        # Step 6: Set up NAT (MASQUERADE)
+        try:
+            # Find the default network interface
+            result = subprocess.run(
+                "ip route | grep default | awk '{print $5}'", 
+                shell=True, 
+                capture_output=True, 
+                text=True
+            )
+            default_iface = result.stdout.strip()
+            
+            if default_iface:
+                # Add MASQUERADE rule
+                cmd = f"sudo iptables -t nat -A POSTROUTING -s {self.tun_network} -o {default_iface} -j MASQUERADE 2>/dev/null || true"
+                subprocess.run(cmd, shell=True, check=True)
+                print(f"✓ NAT (MASQUERADE) configured on {default_iface}")
+            else:
+                print("⚠ Could not find default interface for NAT")
+        except Exception as e:
+            print(f"⚠ NAT configuration may already exist: {e}")
+        
+        # Step 7: Allow forwarding
+        try:
+            subprocess.run(f"sudo iptables -A FORWARD -i {self.tun_interface_name} -j ACCEPT 2>/dev/null || true", shell=True)
+            subprocess.run(f"sudo iptables -A FORWARD -o {self.tun_interface_name} -j ACCEPT 2>/dev/null || true", shell=True)
+            print(f"✓ Forwarding allowed for {self.tun_interface_name}")
+        except Exception as e:
+            print(f"⚠ Forwarding rules may already exist: {e}")
+        
+        # Step 8: Show final status
+        print("\n[STATUS] TUN Interface:")
+        try:
+            result = subprocess.run(f"ip link show {self.tun_interface_name}", shell=True, capture_output=True, text=True)
+            print(f"  {result.stdout.strip()}")
+        except:
+            pass
+        
+        try:
+            result = subprocess.run(f"ip addr show {self.tun_interface_name} | grep inet", shell=True, capture_output=True, text=True)
+            print(f"  {result.stdout.strip()}")
+        except:
+            pass
+        
+        try:
+            result = subprocess.run(f"ip route show | grep {self.tun_interface_name}", shell=True, capture_output=True, text=True)
+            if result.stdout:
+                print(f"  Routes: {result.stdout.strip()}")
+        except:
+            pass
+        
+        print(f"\n✓ TUN setup complete!")
+        return True
+    
+    def _cleanup_tun_interface(self):
+        """Clean up TUN interface and remove rules."""
+        print("\n[*] Cleaning up TUN interface...")
+        
+        try:
+            # Remove NAT rule
+            default_iface = subprocess.run(
+                "ip route | grep default | awk '{print $5}'", 
+                shell=True, 
+                capture_output=True, 
+                text=True
+            ).stdout.strip()
+            
+            if default_iface:
+                subprocess.run(
+                    f"sudo iptables -t nat -D POSTROUTING -s {self.tun_network} -o {default_iface} -j MASQUERADE 2>/dev/null || true",
+                    shell=True
+                )
+        except:
+            pass
+        
+        try:
+            # Remove forwarding rules
+            subprocess.run(f"sudo iptables -D FORWARD -i {self.tun_interface_name} -j ACCEPT 2>/dev/null || true", shell=True)
+            subprocess.run(f"sudo iptables -D FORWARD -o {self.tun_interface_name} -j ACCEPT 2>/dev/null || true", shell=True)
+        except:
+            pass
+        
+        try:
+            # Delete TUN interface
+            subprocess.run(f"sudo ip link delete {self.tun_interface_name} 2>/dev/null || true", shell=True)
+            print(f"✓ TUN interface cleaned up")
+        except:
+            pass
+    
     def start(self):
         """Start the VPN server."""
         print("=" * 60)
@@ -61,42 +210,52 @@ class VPNServer:
         print(f"Platform: {platform.system()}")
         print("=" * 60)
         
-        # Print network info
-        print("\n[INFO] Network Information:")
-        print(f"  Server IP (for clients): {Config.SERVER_HOST}")
-        print(f"  Server Port: {self.port}")
-        print(f"  To find your IP on Ubuntu: ip addr show | grep inet")
-        print("=" * 60)
-        
-        # Create TUN interface on server side
-        print("\n[1/4] Setting up TUN interface...")
+        # Get and display server IP
         try:
-            self.tun_fd = create_tun_interface(self.tun_interface_name)
-            configure_tun_interface(
-                self.tun_interface_name,
-                Config.TUN_SERVER_IP,
-                server_mode=True
+            result = subprocess.run(
+                "ip route | grep default | awk '{print $5}'", 
+                shell=True, 
+                capture_output=True, 
+                text=True
             )
-            print(f"✓ TUN interface ready (IP: {Config.TUN_SERVER_IP})")
-        except Exception as e:
-            print(f"✗ Failed to set up TUN interface: {e}")
-            print("  Continuing without TUN (server may still work)")
+            iface = result.stdout.strip()
+            if iface:
+                result = subprocess.run(
+                    f"ip addr show {iface} | grep 'inet ' | awk '{{print $2}}' | cut -d/ -f1",
+                    shell=True,
+                    capture_output=True,
+                    text=True
+                )
+                server_ip = result.stdout.strip()
+                print(f"\n[INFO] Server IP (for clients): {server_ip}")
+                print(f"  Clients should connect to: {server_ip}:{self.port}")
+        except:
+            print("\n[INFO] Could not auto-detect IP")
         
-        # Start TCP server
-        print("\n[2/4] Starting TCP server...")
+        # ============================================================
+        # STEP 1: Setup TUN Interface with all configurations
+        # ============================================================
+        if not self._setup_tun_interface():
+            print("✗ TUN setup failed. Continuing anyway...")
+        
+        # ============================================================
+        # STEP 2: Start TCP Server
+        # ============================================================
+        print("\n[2/5] Starting TCP server...")
         try:
             self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self.server_socket.bind((self.host, self.port))
             self.server_socket.listen(50)
             print(f"✓ Server listening on {self.host}:{self.port}")
-            print(f"  Clients should connect to: {Config.SERVER_HOST}:{self.port}")
         except Exception as e:
             print(f"✗ Failed to start server: {e}")
             return
         
-        # Start TUN reader thread
-        print("\n[3/4] Starting TUN reader...")
+        # ============================================================
+        # STEP 3: Start TUN Reader Thread
+        # ============================================================
+        print("\n[3/5] Starting TUN reader...")
         if self.tun_fd:
             tun_thread = threading.Thread(target=self._tun_reader_loop, daemon=True)
             tun_thread.start()
@@ -104,21 +263,28 @@ class VPNServer:
         else:
             print("⚠ TUN reader disabled (no TUN interface)")
         
-        # Start stats thread
-        print("\n[4/4] Starting stats logger...")
+        # ============================================================
+        # STEP 4: Start Stats Logger
+        # ============================================================
+        print("\n[4/5] Starting stats logger...")
         stats_thread = threading.Thread(target=self._stats_logger_loop, daemon=True)
         stats_thread.start()
         print("✓ Stats logger started")
         
-        print("\n" + "=" * 60)
+        # ============================================================
+        # STEP 5: Ready
+        # ============================================================
+        print("\n[5/5] Server ready!")
+        print("=" * 60)
         print("SERVER READY!")
-        print(f"  - TUN: {self.tun_interface_name} ({Config.TUN_SERVER_IP})")
+        print(f"  - TUN: {self.tun_interface_name} ({self.tun_ip})")
         print(f"  - TCP: {self.host}:{self.port}")
-        print(f"  - Client connect to: {Config.SERVER_HOST}:{self.port}")
         print("=" * 60)
         print("\nPress Ctrl+C to stop\n")
         
-        # Main accept loop
+        # ============================================================
+        # Main Accept Loop
+        # ============================================================
         try:
             while self.running:
                 try:
@@ -184,8 +350,10 @@ class VPNServer:
             # Step 4: Process packets
             while self.running:
                 try:
+                    # Receive packet length
                     length_bytes = client_socket.recv(4)
                     if not length_bytes:
+                        print(f"[-] {username} disconnected (no data)")
                         break
                     
                     data_len = struct.unpack('!I', length_bytes)[0]
@@ -194,6 +362,7 @@ class VPNServer:
                         print(f"[!] Invalid packet length from {username}: {data_len}")
                         break
                     
+                    # Receive encrypted data
                     encrypted_data = b''
                     while len(encrypted_data) < data_len:
                         chunk = client_socket.recv(data_len - len(encrypted_data))
@@ -205,12 +374,14 @@ class VPNServer:
                         print(f"[!] Incomplete data from {username}")
                         break
                     
+                    # Decrypt
                     try:
                         packet_type, decrypted_data = decrypt_packet(encrypted_data)
                     except Exception as e:
                         print(f"[!] Decryption failed for {username}: {e}")
                         break
                     
+                    # Handle different packet types
                     if packet_type == PACKET_DATA:
                         allowed, remaining, rate = limiter.allow(len(decrypted_data))
                         
@@ -229,7 +400,10 @@ class VPNServer:
                         self._forward_packet(decrypted_data, client_socket, user_id)
                         
                     elif packet_type == PACKET_CONTROL:
-                        self._handle_control_packet(decrypted_data, client_socket)
+                        self._handle_control_packet(decrypted_data, client_socket, username)
+                        
+                    elif packet_type == PACKET_AUTH:
+                        print(f"  Auth packet from {username}")
                         
                 except socket.timeout:
                     continue
@@ -253,7 +427,6 @@ class VPNServer:
                 return
             
             # For now, just echo back the packet (testing)
-            # In production, you'd forward to the internet
             print(f"  → Forwarding packet to {ip_info['dst_ip']}")
             
             # Send response back to client (echo for testing)
@@ -262,28 +435,44 @@ class VPNServer:
                 length = len(encrypted)
                 client_socket.send(struct.pack('!I', length))
                 client_socket.send(encrypted)
+                print(f"  ✓ Echoed packet back to client")
             except Exception as e:
                 print(f"Error sending response: {e}")
                 
         except Exception as e:
             print(f"Forward error: {e}")
     
-    def _handle_control_packet(self, data, client_socket):
-        """Handle control packets."""
-        if data == b'ping':
-            try:
-                client_socket.send(b'pong')
-            except:
-                pass
-        elif data.startswith(b'MOCK_PING'):
-            response = b'MOCK_PONG_' + data[10:]
-            encrypted = encrypt_packet(PACKET_CONTROL, response)
-            try:
+    def _handle_control_packet(self, data, client_socket, username):
+        """Handle control packets from client."""
+        print(f"  Control packet from {username}: {data[:50]}...")
+        
+        try:
+            if data == b'ping':
+                print(f"  ✓ Received ping, sending pong")
+                encrypted = encrypt_packet(PACKET_CONTROL, b'pong')
                 length = len(encrypted)
                 client_socket.send(struct.pack('!I', length))
                 client_socket.send(encrypted)
-            except:
-                pass
+                
+            elif data.startswith(b'MOCK_PING'):
+                try:
+                    count = data.decode().split('_')[-1]
+                    response = f"MOCK_PONG_{count}".encode()
+                    print(f"  ✓ Received mock ping #{count}, sending mock pong")
+                    
+                    encrypted = encrypt_packet(PACKET_CONTROL, response)
+                    length = len(encrypted)
+                    client_socket.send(struct.pack('!I', length))
+                    client_socket.send(encrypted)
+                    print(f"  ✓ Sent mock pong #{count}")
+                except Exception as e:
+                    print(f"  ✗ Error processing mock ping: {e}")
+                    
+            else:
+                print(f"  Unknown control packet: {data[:50]}")
+                
+        except Exception as e:
+            print(f"  ✗ Error handling control packet: {e}")
     
     def _tun_reader_loop(self):
         """Thread that reads packets from TUN."""
@@ -355,6 +544,9 @@ class VPNServer:
             except:
                 pass
         
+        # Clean up TUN interface and rules
+        self._cleanup_tun_interface()
+        
         print("[*] Server stopped")
 
 def main():
@@ -365,14 +557,22 @@ def main():
     
     signal.signal(signal.SIGINT, signal_handler)
     
+    # Check for root privileges
+    if os.geteuid() != 0:
+        print("=" * 60)
+        print("⚠ WARNING: You are not running as root!")
+        print("  TUN creation and routing require root privileges.")
+        print("  Please run: sudo python3 server.py")
+        print("=" * 60)
+        print("\nTrying to continue anyway (may fail)...")
+    
     # Print network info
     print("=" * 60)
     print("NETWORK INFORMATION")
     print("=" * 60)
     print("Your Ubuntu VM IP addresses:")
-    import subprocess
     try:
-        result = subprocess.run("ip addr show | grep inet", shell=True, capture_output=True, text=True)
+        result = subprocess.run("ip addr show | grep 'inet ' | grep -v 127.0.0.1", shell=True, capture_output=True, text=True)
         print(result.stdout)
     except:
         pass

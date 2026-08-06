@@ -1,27 +1,60 @@
+#!/usr/bin/env python3
+# encryption.py - AES encryption/decryption functions
+
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
 import os
 import struct
+import hashlib
 
+# Import encryption key from config
 from config import Config
 
+# Define packet types
 PACKET_DATA = 0x01
 PACKET_AUTH = 0x02
 PACKET_CONTROL = 0x03
 
-def encrypt_packet(packet_type, data):
+def get_encryption_key():
+    """
+    Get a properly sized encryption key.
+    If the key is too short or too long, hash it to get 32 bytes.
+    """
     key = Config.ENCRYPTION_KEY
     
-    if len(key) != 32:
-        raise ValueError(f"Key must be 32 bytes, got {len(key)}")
+    # If key is bytes and length is not 32, hash it
+    if isinstance(key, bytes):
+        if len(key) != 32:
+            # Use SHA-256 to get exactly 32 bytes
+            key = hashlib.sha256(key).digest()
+    elif isinstance(key, str):
+        # Convert string to bytes and hash
+        key = hashlib.sha256(key.encode()).digest()
     
+    return key
+
+def encrypt_packet(packet_type, data):
+    """
+    Encrypt packet data with AES-256-CBC.
+    
+    Args:
+        packet_type: Type of packet (DATA, AUTH, CONTROL)
+        data: Raw data to encrypt
+    
+    Returns:
+        bytes: [packet_type][IV(16 bytes)][encrypted_data]
+    """
+    # Get properly sized key
+    key = get_encryption_key()
+    
+    # Generate random IV - 16 bytes for AES
     iv = os.urandom(16)
     
     try:
+        # Create AES cipher in CBC mode with the IV
         cipher = AES.new(key, AES.MODE_CBC, iv)
         
         # Pad data to multiple of AES block size (16 bytes)
-        # PKCS7 padding adds bytes equal to the number of padding bytes
         padded_data = pad(data, AES.block_size)
         
         # Encrypt the padded data
@@ -44,16 +77,9 @@ def decrypt_packet(encrypted_data):
     
     Returns:
         tuple: (packet_type, decrypted_data)
-        
-    The decryption process:
-    1. Extract packet type from first byte
-    2. Extract IV (next 16 bytes)
-    3. Extract ciphertext (remaining bytes)
-    4. Decrypt with AES-256-CBC
-    5. Remove padding
     """
-    # Get encryption key from config
-    key = Config.ENCRYPTION_KEY
+    # Get properly sized key
+    key = get_encryption_key()
     
     # Ensure we have enough data
     if len(encrypted_data) < 17:  # 1 byte type + 16 bytes IV
@@ -84,18 +110,13 @@ def decrypt_packet(encrypted_data):
         raise RuntimeError(f"Decryption failed: {e}")
 
 def generate_session_key():
-    """
-    Generate a random session key for key exchange.
-    In a real implementation, this would be used for forward secrecy.
-    """
+    """Generate a random session key for key exchange."""
     return os.urandom(32)
 
 def encrypt_with_session_key(key, data):
-    """
-    Encrypt data with a session key (for key exchange).
-    """
+    """Encrypt data with a session key."""
     if len(key) != 32:
-        raise ValueError("Session key must be 32 bytes")
+        key = hashlib.sha256(key).digest()
     
     iv = os.urandom(16)
     cipher = AES.new(key, AES.MODE_CBC, iv)
@@ -105,11 +126,9 @@ def encrypt_with_session_key(key, data):
     return iv + ciphertext
 
 def decrypt_with_session_key(key, encrypted_data):
-    """
-    Decrypt data with a session key.
-    """
+    """Decrypt data with a session key."""
     if len(key) != 32:
-        raise ValueError("Session key must be 32 bytes")
+        key = hashlib.sha256(key).digest()
     
     iv = encrypted_data[:16]
     ciphertext = encrypted_data[16:]
@@ -119,3 +138,22 @@ def decrypt_with_session_key(key, encrypted_data):
     plaintext = unpad(padded_data, AES.block_size)
     
     return plaintext
+
+# Quick test function
+def test_encryption():
+    """Test encryption/decryption."""
+    test_data = b"Hello VPN!"
+    print(f"Original: {test_data}")
+    
+    encrypted = encrypt_packet(PACKET_DATA, test_data)
+    print(f"Encrypted: {encrypted[:20]}... (length: {len(encrypted)})")
+    
+    packet_type, decrypted = decrypt_packet(encrypted)
+    print(f"Decrypted: {decrypted}")
+    print(f"Packet type: {packet_type}")
+    
+    assert decrypted == test_data
+    print("✓ Encryption test passed!")
+
+if __name__ == "__main__":
+    test_encryption()

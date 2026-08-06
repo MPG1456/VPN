@@ -43,7 +43,7 @@ class VPNClient:
                 print("On Ubuntu VM, run: ip addr show | grep inet")
                 server_host = input("Server IP (e.g., 192.168.1.100): ").strip()
                 if not server_host:
-                    server_host = '192.168.1.100'  # Default fallback
+                    server_host = '192.168.1.100'
             else:
                 server_host = '127.0.0.1'
         
@@ -55,11 +55,14 @@ class VPNClient:
         self.server_socket = None
         self.running = True
         self.authenticated = False
+        self.mock_count = 0
         
         # Stats
         self.stats = {
             'bytes_sent': 0,
             'bytes_received': 0,
+            'packets_sent': 0,
+            'packets_received': 0,
             'start_time': time.time()
         }
         self.stats_lock = threading.Lock()
@@ -77,7 +80,9 @@ class VPNClient:
         print(f"\n[1/3] Connecting to server {self.server_host}:{self.server_port}...")
         try:
             self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.server_socket.settimeout(5.0)  # Set timeout for operations
             self.server_socket.connect((self.server_host, self.server_port))
+            self.server_socket.settimeout(None)  # Remove timeout after connect
             print(f"✓ Connected to server")
         except Exception as e:
             print(f"✗ Failed to connect to server: {e}")
@@ -140,24 +145,39 @@ class VPNClient:
         print("\n[MOCK MODE] Running without TUN interface")
         print("  Sending test packets to server...")
         
-        # Send a test packet every 5 seconds
         def mock_send():
             count = 0
             while self.running and self.authenticated:
-                time.sleep(5)
-                count += 1
-                test_data = f"MOCK_PING_{count}".encode()
-                encrypted = encrypt_packet(PACKET_CONTROL, test_data)
                 try:
-                    length = len(encrypted)
-                    self.server_socket.send(struct.pack('!I', length))
-                    self.server_socket.send(encrypted)
-                    print(f"  ✓ Sent mock packet {count}")
-                except:
+                    time.sleep(10)
+                    count += 1
+                    test_data = f"MOCK_PING_{count}".encode()
+                    
+                    # Encrypt the test data
+                    try:
+                        encrypted = encrypt_packet(PACKET_CONTROL, test_data)
+                        
+                        # Send to server
+                        length = len(encrypted)
+                        self.server_socket.send(struct.pack('!I', length))
+                        self.server_socket.send(encrypted)
+                        
+                        with self.stats_lock:
+                            self.stats['packets_sent'] += 1
+                        
+                        print(f"  ✓ Sent mock packet #{count} ({len(test_data)} bytes)")
+                        
+                    except Exception as e:
+                        print(f"  ✗ Failed to send mock packet: {e}")
+                        break
+                        
+                except Exception as e:
+                    print(f"  ✗ Mock send error: {e}")
                     break
         
         mock_thread = threading.Thread(target=mock_send, daemon=True)
         mock_thread.start()
+        print("  Mock sender started")
     
     def _tun_reader_loop(self):
         """Thread that reads packets from TUN and sends to server."""
@@ -178,6 +198,7 @@ class VPNClient:
                     
                     with self.stats_lock:
                         self.stats['bytes_sent'] += len(packet)
+                        self.stats['packets_sent'] += 1
                 except (socket.error, BrokenPipeError):
                     print("[!] Connection to server lost")
                     self.stop()
@@ -193,9 +214,13 @@ class VPNClient:
         
         while self.running and self.authenticated:
             try:
+                # Set a timeout to check if we're still connected
+                self.server_socket.settimeout(10.0)
+                
+                # Receive packet length
                 length_bytes = self.server_socket.recv(4)
                 if not length_bytes:
-                    print("[!] Server disconnected")
+                    print("[!] Server disconnected (no data)")
                     break
                 
                 data_len = struct.unpack('!I', length_bytes)[0]
@@ -204,6 +229,7 @@ class VPNClient:
                     print(f"[!] Invalid packet length: {data_len}")
                     continue
                 
+                # Receive encrypted data
                 encrypted_data = b''
                 while len(encrypted_data) < data_len:
                     chunk = self.server_socket.recv(data_len - len(encrypted_data))
@@ -215,28 +241,40 @@ class VPNClient:
                     print("[!] Incomplete data from server")
                     break
                 
+                # Decrypt
                 try:
                     packet_type, decrypted_data = decrypt_packet(encrypted_data)
+                    
+                    with self.stats_lock:
+                        self.stats['packets_received'] += 1
+                        self.stats['bytes_received'] += len(decrypted_data)
+                    
+                    print(f"  ↺ Received: type={packet_type}, size={len(decrypted_data)} bytes")
+                    
                 except Exception as e:
                     print(f"[!] Decryption failed: {e}")
                     continue
                 
+                # Handle different packet types
                 if packet_type == PACKET_DATA:
                     if self.tun_fd:
                         write_tun_packet(self.tun_fd, decrypted_data)
-                        with self.stats_lock:
-                            self.stats['bytes_received'] += len(decrypted_data)
+                        print(f"  ↺ Data packet written to TUN")
                     else:
-                        # Mock mode - just acknowledge
-                        print(f"  ↺ Received packet: {len(decrypted_data)} bytes")
+                        print(f"  ↺ Data packet (mock mode): {len(decrypted_data)} bytes")
                         
                 elif packet_type == PACKET_CONTROL:
                     self._handle_control_packet(decrypted_data)
                     
+                elif packet_type == PACKET_AUTH:
+                    print(f"  ↺ Auth packet received")
+                    
             except socket.timeout:
+                # Timeout is normal - just continue
                 continue
             except socket.error as e:
-                print(f"[!] Socket error: {e}")
+                if self.running:
+                    print(f"[!] Socket error: {e}")
                 break
             except Exception as e:
                 if self.running:
@@ -244,17 +282,29 @@ class VPNClient:
                 break
         
         if self.running:
+            print("[*] Server reader loop ended, disconnecting...")
             self.stop()
     
     def _handle_control_packet(self, data):
         """Handle control packets from server."""
-        if data == b'pong':
-            pass
-        elif data.startswith(b'MOCK_PONG'):
-            print(f"  ✓ Received mock response: {data.decode()}")
-        elif data == b'disconnect':
-            print("[!] Server requested disconnect")
-            self.stop()
+        try:
+            if data == b'pong':
+                print("  ✓ Received pong")
+            elif data.startswith(b'MOCK_PONG'):
+                # Extract the count
+                parts = data.decode().split('_')
+                if len(parts) >= 3:
+                    count = parts[2]
+                    print(f"  ✓ Received mock pong #{count}")
+                else:
+                    print(f"  ✓ Received mock pong: {data.decode()}")
+            elif data == b'disconnect':
+                print("[!] Server requested disconnect")
+                self.stop()
+            else:
+                print(f"  ↺ Control packet: {data[:50]}...")
+        except Exception as e:
+            print(f"  ✗ Error handling control packet: {e}")
     
     def stop(self):
         """Stop the client cleanly."""
@@ -270,8 +320,15 @@ class VPNClient:
         elapsed = time.time() - self.stats['start_time']
         sent = self.stats['bytes_sent']
         recv = self.stats['bytes_received']
-        print(f"\n[STATS] Sent: {sent/1024/1024:.2f} MB, Received: {recv/1024/1024:.2f} MB, "
-              f"Duration: {elapsed/60:.1f} min")
+        pkts_sent = self.stats['packets_sent']
+        pkts_recv = self.stats['packets_received']
+        
+        print(f"\n[STATS]")
+        print(f"  Packets Sent: {pkts_sent}")
+        print(f"  Packets Received: {pkts_recv}")
+        print(f"  Bytes Sent: {sent/1024/1024:.2f} MB")
+        print(f"  Bytes Received: {recv/1024/1024:.2f} MB")
+        print(f"  Duration: {elapsed/60:.1f} min")
         
         print("[*] Client stopped")
 
@@ -293,8 +350,8 @@ def main():
     
     server_host = input("Server IP (Ubuntu VM IP): ").strip()
     if not server_host:
-        print("No IP entered. Using default 192.168.1.100")
-        server_host = '192.168.1.100'
+        print("No IP entered. Using default 192.168.134.130")
+        server_host = '192.168.134.130'
     
     server_port = input("Server port (default: 8080): ").strip()
     if not server_port:

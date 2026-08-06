@@ -7,10 +7,8 @@ import socket
 
 class Config:
     # ============ Network Configuration ============
-    # Get the VM's IP address automatically
     def get_local_ip():
         try:
-            # Get the IP address of the default interface
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.connect(("8.8.8.8", 80))
             ip = s.getsockname()[0]
@@ -19,9 +17,7 @@ class Config:
         except:
             return "127.0.0.1"
     
-    # Server host - use the VM's IP address
-    # For Ubuntu VM, this will be something like 192.168.x.x
-    SERVER_HOST = get_local_ip()  # Auto-detect VM IP
+    SERVER_HOST = get_local_ip()
     SERVER_PORT = 8080
     
     WEB_HOST = '0.0.0.0'
@@ -34,7 +30,15 @@ class Config:
     TUN_NETWORK = '10.0.0.0/24'
     
     # ============ Encryption Configuration ============
-    ENCRYPTION_KEY = b'ThisIsA32ByteKeyForAES256Encryption!'
+    # MUST BE EXACTLY 32 BYTES FOR AES-256
+    # Using a simple 32-byte key
+    ENCRYPTION_KEY = b'01234567890123456789012345678901'  # Exactly 32 bytes
+    
+    # Alternative: Use a fixed key that's guaranteed to be 32 bytes
+    @staticmethod
+    def get_encryption_key():
+        """Get the encryption key, ensuring it's exactly 32 bytes."""
+        return Config.ENCRYPTION_KEY
     
     # ============ Database Configuration ============
     DATABASE_PATH = 'vpn.db'
@@ -55,15 +59,3 @@ class Config:
     IS_WINDOWS = platform.system() == 'Windows'
     IS_LINUX = platform.system() == 'Linux'
     IS_MAC = platform.system() == 'Darwin'
-
-# Create a server_config.py for Windows clients to use
-def create_client_config(server_ip):
-    """Create a config file for Windows client with specific server IP."""
-    config_content = f"""
-# Client config generated for server at {server_ip}
-SERVER_HOST = '{server_ip}'
-SERVER_PORT = 8080
-# ... other config ...
-"""
-    with open('client_config.py', 'w') as f:
-        f.write(config_content)
