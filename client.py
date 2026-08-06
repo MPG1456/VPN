@@ -1,6 +1,3 @@
-#!/usr/bin/env python3
-# client.py - VPN Client (Ubuntu VM)
-
 import socket
 import struct
 import threading
