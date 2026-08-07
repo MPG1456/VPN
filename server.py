@@ -7,6 +7,7 @@ import sys
 import platform
 import subprocess
 import os
+import select
 from server_config import Config
 from encryption import encrypt_packet, decrypt_packet, PACKET_DATA, PACKET_AUTH, PACKET_CONTROL
 from tun import create_tun_interface, configure_tun_interface, read_tun_packet, write_tun_packet
@@ -20,8 +21,6 @@ class VPNServer:
     def __init__(self, host=None, port=None):
         self.host = host or '0.0.0.0'
         self.port = port or Config.SERVER_PORT
-        
-        print(f"Server will listen on: {self.host}:{self.port}")
         
         self.db = Database()
         self.auth_handler = AuthHandler(self.db)
@@ -49,8 +48,6 @@ class VPNServer:
         self.stats_lock = threading.Lock()
     
     def _setup_tun_interface(self):
-        print("\n[1/5] Setting up TUN interface...")
-        
         try:
             self.tun_fd = create_tun_interface(self.tun_interface_name)
             print(f"✓ Created TUN interface: {self.tun_interface_name}")
@@ -148,7 +145,6 @@ class VPNServer:
         print("=" * 60)
         print(f"  - TUN: {self.tun_interface_name} ({self.tun_ip})")
         print(f"  - TCP: {self.host}:{self.port}")
-        print("  - Clients should connect to: 192.168.134.130:8080")
         print("=" * 60)
         print("\nPress Ctrl+C to stop\n")
         
@@ -265,12 +261,68 @@ class VPNServer:
     
     def _forward_packet(self, packet, client_socket, user_id):
         try:
+            import socket
             ip_info = PacketParser.parse_ip_header(packet)
             if not ip_info:
                 return
             
+            print(f"  → Packet: {ip_info['src_ip']} -> {ip_info['dst_ip']} (proto: {ip_info['protocol']})")
+            
+            if ip_info['dst_ip'] == '10.0.0.1':
+                if ip_info['protocol'] == 1:
+                    print("  → ICMP ping to server, sending reply")
+                    packet_list = bytearray(packet)
+                    
+                    src_ip = socket.inet_aton('10.0.0.1')
+                    dst_ip = socket.inet_aton('10.0.0.2')
+                    packet_list[12:16] = src_ip
+                    packet_list[16:20] = dst_ip
+                    
+                    icmp_offset = ip_info['ihl']
+                    if packet_list[icmp_offset] == 8:
+                        packet_list[icmp_offset] = 0
+                        packet_list[icmp_offset+2:icmp_offset+4] = b'\x00\x00'
+                    
+                    reply_packet = bytes(packet_list)
+                    
+                    encrypted = encrypt_packet(PACKET_DATA, reply_packet)
+                    length = len(encrypted)
+                    client_socket.send(struct.pack('!I', length))
+                    client_socket.send(encrypted)
+                    print(f"  ✓ Sent ICMP reply")
+                    return
+            
             transport_info = PacketParser.parse_tcp_udp_header(packet, ip_info['ihl'])
-            if transport_info:
+            
+            if ip_info['protocol'] == 1:
+                print("  → ICMP packet, forwarding")
+                
+                assigned_port = self.nat_table.add_entry(
+                    client_ip=ip_info['src_ip'],
+                    client_port=0,
+                    dest_ip=ip_info['dst_ip'],
+                    dest_port=0,
+                    client_socket=client_socket,
+                    client_id=user_id
+                )
+                
+                modified_packet = PacketParser.modify_ip_addresses(
+                    packet,
+                    new_src_ip=Config.TUN_SERVER_IP
+                )
+                
+                dest_ip = ip_info['dst_ip']
+                
+                try:
+                    forward_socket = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+                    forward_socket.sendto(modified_packet, (dest_ip, 0))
+                    forward_socket.close()
+                    print(f"  ✓ ICMP sent to {dest_ip}")
+                except Exception as e:
+                    print(f"  ✗ ICMP error: {e}")
+                return
+            
+            if transport_info and 'src_port' in transport_info:
                 src_port = transport_info.get('src_port')
                 dst_port = transport_info.get('dst_port')
                 
@@ -284,38 +336,146 @@ class VPNServer:
                         client_id=user_id
                     )
                     
-                    modified_packet = PacketParser.modify_ip_addresses(
-                        packet,
-                        new_src_ip=Config.TUN_SERVER_IP
-                    )
-                    
-                    modified_packet = PacketParser.modify_tcp_udp_ports(
-                        modified_packet,
-                        ip_info['ihl'],
-                        new_src_port=assigned_port
-                    )
-                    
                     dest_ip = ip_info['dst_ip']
                     dest_port = dst_port
                     
-                    print(f"  → Forwarding to {dest_ip}:{dest_port}")
-                    
-                    proto = socket.SOCK_STREAM if ip_info['protocol'] == 6 else socket.SOCK_DGRAM
-                    forward_socket = socket.socket(socket.AF_INET, proto)
+                    print(f"  → Forwarding TCP/UDP to {dest_ip}:{dest_port}")
                     
                     try:
-                        if ip_info['protocol'] == 6:  # TCP
+                        forward_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM if ip_info['protocol'] == 6 else socket.SOCK_DGRAM)
+                        forward_socket.settimeout(15.0)
+                        
+                        if ip_info['protocol'] == 6:
                             forward_socket.connect((dest_ip, dest_port))
-                            forward_socket.send(modified_packet)
-                        else:  # UDP
-                            forward_socket.sendto(modified_packet, (dest_ip, dest_port))
+                            print(f"  ✓ Connected to {dest_ip}:{dest_port}")
+                            
+                            forward_socket.send(packet[ip_info['ihl']:])
+                            print(f"  ✓ TCP data sent ({len(packet[ip_info['ihl']:])} bytes)")
+                            
+                            response = forward_socket.recv(65535)
+                            if response:
+                                print(f"  ← Received {len(response)} bytes response")
+                                self._send_tcp_response(response, ip_info, transport_info, client_socket, user_id)
+                            else:
+                                print(f"  ⚠ Empty response")
+                                
+                        else:
+                            forward_socket.sendto(packet[ip_info['ihl']:], (dest_ip, dest_port))
+                            print(f"  ✓ UDP data sent")
+                            
+                    except ConnectionRefusedError:
+                        print(f"  ✗ Connection refused by {dest_ip}:{dest_port}")
+                    except socket.timeout:
+                        print(f"  ⚠ Socket timeout")
                     except Exception as e:
-                        print(f"Forward error: {e}")
+                        print(f"  ✗ Forward error: {e}")
                     finally:
                         forward_socket.close()
-                        
+                return
+                    
         except Exception as e:
             print(f"Forward error: {e}")
+    
+    def _send_tcp_response(self, response_data, ip_info, transport_info, client_socket, user_id):
+        try:
+            import socket
+            
+            src_port = transport_info.get('dst_port')
+            dst_port = transport_info.get('src_port')
+            src_ip = ip_info['dst_ip']
+            dst_ip = ip_info['src_ip']
+            
+            print(f"  → Building response packet: {src_ip}:{src_port} -> {dst_ip}:{dst_port}")
+            
+            ip_header = bytearray()
+            ip_header += struct.pack('!BB', 0x45, 0x00)
+            ip_header += struct.pack('!H', 20 + 20 + len(response_data))
+            ip_header += struct.pack('!HH', 0x1234, 0x0000)
+            ip_header += struct.pack('!BB', 0x40, 6)
+            ip_header += struct.pack('!H', 0x0000)
+            ip_header += socket.inet_aton(src_ip)
+            ip_header += socket.inet_aton(dst_ip)
+            
+            tcp_header = bytearray()
+            tcp_header += struct.pack('!H', src_port)
+            tcp_header += struct.pack('!H', dst_port)
+            tcp_header += struct.pack('!I', 0x00000001)
+            tcp_header += struct.pack('!I', 0x00000001)
+            tcp_header += struct.pack('!BB', 0x50, 0x18)
+            tcp_header += struct.pack('!H', 0xFFFF)
+            tcp_header += struct.pack('!H', 0x0000)
+            
+            packet = ip_header + tcp_header + response_data
+            
+            encrypted = encrypt_packet(PACKET_DATA, bytes(packet))
+            length = len(encrypted)
+            client_socket.send(struct.pack('!I', length))
+            client_socket.send(encrypted)
+            print(f"  ✓ Response forwarded to client ({len(response_data)} bytes)")
+            
+        except Exception as e:
+            print(f"  ✗ Response error: {e}")
+    
+    def _handle_icmp_reply(self, packet):
+        try:
+            import socket
+            ip_info = PacketParser.parse_ip_header(packet)
+            if not ip_info:
+                return
+            
+            src_ip = ip_info['src_ip']
+            dst_ip = ip_info['dst_ip']
+            
+            result = self.nat_table.lookup(
+                src_ip=src_ip,
+                src_port=0,
+                dest_ip=dst_ip,
+                dest_port=0
+            )
+            
+            if result:
+                client_ip, client_port, client_socket, client_id = result
+                print(f"  → Found NAT entry: client {client_ip}")
+                
+                modified_packet = PacketParser.modify_ip_addresses(
+                    packet,
+                    new_dst_ip=client_ip
+                )
+                
+                encrypted = encrypt_packet(PACKET_DATA, modified_packet)
+                length = len(encrypted)
+                client_socket.send(struct.pack('!I', length))
+                client_socket.send(encrypted)
+                print(f"  ✓ ICMP reply forwarded")
+            else:
+                print(f"  ⚠ No NAT entry found for ICMP")
+            
+        except Exception as e:
+            print(f"ICMP reply error: {e}")
+    
+    def _tun_reader_loop(self):
+        print("[*] TUN reader thread started")
+        
+        while self.running and self.tun_fd:
+            try:
+                packet = read_tun_packet(self.tun_fd)
+                if not packet:
+                    time.sleep(0.01)
+                    continue
+                
+                ip_info = PacketParser.parse_ip_header(packet)
+                if not ip_info:
+                    continue
+                
+                print(f"  ← TUN packet: {ip_info['src_ip']} -> {ip_info['dst_ip']} (proto: {ip_info['protocol']})")
+                
+                if ip_info['protocol'] == 1:
+                    self._handle_icmp_reply(packet)
+                
+            except Exception as e:
+                if self.running:
+                    print(f"TUN reader error: {e}")
+                time.sleep(0.1)
     
     def _handle_control_packet(self, data, client_socket, username):
         if data == b'ping':
@@ -331,19 +491,6 @@ class VPNServer:
                 client_socket.send(encrypted)
             except:
                 pass
-    
-    def _tun_reader_loop(self):
-        while self.running and self.tun_fd:
-            try:
-                packet = read_tun_packet(self.tun_fd)
-                if not packet:
-                    time.sleep(0.01)
-                    continue
-                # Here you'd send to clients
-            except Exception as e:
-                if self.running:
-                    print(f"TUN reader error: {e}")
-                time.sleep(0.1)
     
     def _cleanup_client(self, client_socket):
         with self.client_lock:
