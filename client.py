@@ -1,13 +1,19 @@
+#!/usr/bin/env python3
+# client.py - VPN Client with direct TUN reading
+
 import socket
 import struct
 import threading
 import time
 import sys
 import signal
+import os
 import subprocess
+import select
+import fcntl
+
 from client_config import Config
 from encryption import encrypt_packet, decrypt_packet, PACKET_DATA, PACKET_AUTH, PACKET_CONTROL
-from tun import create_tun_interface, configure_tun_interface, read_tun_packet, write_tun_packet
 from auth import ClientAuth
 
 class VPNClient:
@@ -31,11 +37,49 @@ class VPNClient:
         
         print(f"Server: {self.server_host}:{self.server_port}")
     
+    def _create_tun(self):
+        """Create TUN interface using direct ioctl."""
+        print("  Creating TUN interface...")
+        
+        try:
+            # Step 1: Open TUN device
+            tun_fd = os.open("/dev/net/tun", os.O_RDWR)
+            print(f"  ✓ Opened /dev/net/tun, FD: {tun_fd}")
+            
+            # Step 2: Configure TUN interface
+            TUNSETIFF = 0x400454ca
+            IFF_TUN = 0x0001
+            IFF_NO_PI = 0x1000
+            
+            # Create the interface
+            iface = struct.pack("16sH", b"tun0", IFF_TUN | IFF_NO_PI)
+            fcntl.ioctl(tun_fd, TUNSETIFF, iface)
+            print(f"  ✓ Created TUN interface: tun0")
+            
+            # Step 3: Configure IP and bring UP
+            subprocess.run("sudo ip addr add 10.0.0.2/24 dev tun0 2>/dev/null || true", shell=True)
+            subprocess.run("sudo ip link set tun0 up", shell=True)
+            
+            # Step 4: Add route (only for VPN network, not default)
+            subprocess.run("sudo ip route add 10.0.0.0/24 dev tun0 2>/dev/null || true", shell=True)
+            
+            # Step 5: Remove default route via tun0 if it exists
+            subprocess.run("sudo ip route del default via 10.0.0.1 dev tun0 2>/dev/null || true", shell=True)
+            
+            print(f"  ✓ TUN ready! FD: {tun_fd}")
+            return tun_fd
+            
+        except Exception as e:
+            print(f"  ✗ Failed to create TUN: {e}")
+            raise
+    
     def start(self):
+        """Start the VPN client."""
         print("=" * 60)
         print("VPN CLIENT STARTING")
         print("=" * 60)
         
+        # Step 1: Connect
         print(f"\n[1/4] Connecting to server {self.server_host}:{self.server_port}...")
         try:
             self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -45,6 +89,7 @@ class VPNClient:
             print(f"✗ Failed to connect: {e}")
             return
         
+        # Step 2: Authenticate
         print("\n[2/4] Authenticating...")
         username = input("Username: ").strip()
         password = input("Password: ").strip()
@@ -58,73 +103,88 @@ class VPNClient:
         self.authenticated = True
         print("✓ Authentication successful")
         
+        # Step 3: Create TUN
         print("\n[3/4] Creating TUN interface...")
         try:
-            self.tun_fd = create_tun_interface('tun0')
-            configure_tun_interface('tun0', '10.0.0.2')
-            
-            subprocess.run("sudo ip route add 10.0.0.0/24 dev tun0 2>/dev/null || true", shell=True)
-            print("✓ TUN interface ready")
-            
+            self.tun_fd = self._create_tun()
+            print("✓ TUN interface ready!")
             print(f"  IP: 10.0.0.2")
-            subprocess.run("ip link show tun0", shell=True)
-            
+            print(f"  FD: {self.tun_fd}")
         except Exception as e:
             print(f"✗ Failed to create TUN: {e}")
             return
         
+        # Step 4: Start forwarding
         print("\n[4/4] Starting packet forwarding...")
         
+        # Start TUN reader thread
         tun_thread = threading.Thread(target=self._tun_reader_loop, daemon=True)
         tun_thread.start()
         print("✓ TUN reader started")
         
+        # Start server reader (main)
         print("\n" + "=" * 60)
         print("VPN CLIENT READY!")
         print(f"  - Server: {self.server_host}:{self.server_port}")
         print(f"  - TUN IP: 10.0.0.2")
-        print("  - Test: ping 10.0.0.1")
-        print("  - NAT test: ping 8.8.8.8")
+        print("  - Test: ping -I tun0 10.0.0.1")
         print("=" * 60)
         print("\nPress Ctrl+C to disconnect\n")
         
         self._server_reader_loop()
     
     def _tun_reader_loop(self):
-        print("[*] TUN reader started")
+        """Read from TUN, send to server."""
+        print(f"[*] TUN reader thread started (FD: {self.tun_fd})")
         
         while self.running and self.authenticated:
             try:
-                packet = read_tun_packet(self.tun_fd)
-                if not packet:
-                    time.sleep(0.01)
-                    continue
+                # Use select to wait for TUN data
+                rlist, _, _ = select.select([self.tun_fd], [], [], 1.0)
                 
-                encrypted = encrypt_packet(PACKET_DATA, packet)
-                try:
-                    length = len(encrypted)
-                    self.server_socket.send(struct.pack('!I', length))
-                    self.server_socket.send(encrypted)
+                if self.tun_fd in rlist:
+                    # Read packet from TUN
+                    packet = os.read(self.tun_fd, 65535)
                     
-                    with self.stats_lock:
-                        self.stats['bytes_sent'] += len(packet)
-                        self.stats['packets_sent'] += 1
+                    if packet and len(packet) > 0:
+                        print(f"  → TUN packet: {len(packet)} bytes")
                         
-                except (socket.error, BrokenPipeError):
-                    print("[!] Connection lost")
-                    self.stop()
-                    break
-                    
+                        # Encrypt
+                        encrypted = encrypt_packet(PACKET_DATA, packet)
+                        
+                        # Send to server
+                        try:
+                            length = len(encrypted)
+                            self.server_socket.send(struct.pack('!I', length))
+                            self.server_socket.send(encrypted)
+                            
+                            with self.stats_lock:
+                                self.stats['bytes_sent'] += len(packet)
+                                self.stats['packets_sent'] += 1
+                                
+                        except (socket.error, BrokenPipeError) as e:
+                            print(f"[!] Send error: {e}")
+                            self.stop()
+                            break
+                    else:
+                        time.sleep(0.01)
+                        
             except Exception as e:
                 if self.running:
                     print(f"[!] TUN error: {e}")
                 time.sleep(0.1)
+        
+        print("[*] TUN reader stopped")
     
     def _server_reader_loop(self):
+        """Read from server, write to TUN."""
         print("[*] Server reader started")
         
         while self.running and self.authenticated:
             try:
+                self.server_socket.settimeout(5.0)
+                
+                # Receive length
                 length_bytes = self.server_socket.recv(4)
                 if not length_bytes:
                     print("[!] Server disconnected")
@@ -135,6 +195,7 @@ class VPNClient:
                 if data_len > 65535 or data_len < 1:
                     continue
                 
+                # Receive data
                 encrypted_data = b''
                 while len(encrypted_data) < data_len:
                     chunk = self.server_socket.recv(data_len - len(encrypted_data))
@@ -145,10 +206,12 @@ class VPNClient:
                 if len(encrypted_data) < data_len:
                     break
                 
+                # Decrypt
                 packet_type, decrypted_data = decrypt_packet(encrypted_data)
                 
                 if packet_type == PACKET_DATA:
-                    write_tun_packet(self.tun_fd, decrypted_data)
+                    # Write to TUN
+                    os.write(self.tun_fd, decrypted_data)
                     
                     with self.stats_lock:
                         self.stats['bytes_received'] += len(decrypted_data)
@@ -158,7 +221,7 @@ class VPNClient:
                     if decrypted_data == b'pong':
                         print("  ✓ Received pong")
                     elif decrypted_data.startswith(b'MOCK_PONG'):
-                        print(f"  ✓ Received mock response")
+                        print(f"  ✓ {decrypted_data.decode()}")
                         
             except socket.timeout:
                 continue
@@ -174,6 +237,7 @@ class VPNClient:
             self.stop()
     
     def stop(self):
+        """Stop client."""
         print("\n[*] Shutting down...")
         self.running = False
         
@@ -185,13 +249,15 @@ class VPNClient:
         
         if self.tun_fd:
             try:
-                subprocess.run("sudo ip link delete tun0 2>/dev/null || true", shell=True)
+                os.close(self.tun_fd)
             except:
                 pass
         
         elapsed = time.time() - self.stats['start_time']
         print(f"\n[STATS] Sent: {self.stats['bytes_sent']/1024/1024:.2f} MB, "
               f"Received: {self.stats['bytes_received']/1024/1024:.2f} MB, "
+              f"Packets Sent: {self.stats['packets_sent']}, "
+              f"Packets Recv: {self.stats['packets_received']}, "
               f"Duration: {elapsed/60:.1f} min")
         print("[*] Client stopped")
 
