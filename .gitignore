@@ -38,3 +38,9 @@ Thumbs.db
 # Logs
 /logs/
 *.log
+# virtualenv - was committed by accident and bloats the repo (~2600 files)
+venv/
+
+# application database - contains user records, must not be in version control
+vpn.db
+*.db
